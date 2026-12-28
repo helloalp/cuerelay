@@ -1683,6 +1683,378 @@ def test_dropped_cjk_match() -> None:
     assert runner._ordered_overlap("如何回应学弟帮助请求", "如何回应学弟助请") >= 0.5
 
 
+def test_window_health_bounded() -> None:
+    """探活与限时：坏句柄不能炸，卡住的调用必须能被放弃。
+
+    SetForegroundWindow 卡在一个不处理消息的窗口上时永远不返回。以前
+    ensure_foreground 直接调它，调用它的后台线程就跟着一起挂死——界面停在
+    "正在启动…"，用户只能去结束进程。显卡驱动被重置时 Chromium 正好是这个
+    状态，所以这条不是理论风险。
+
+    这里验的是兜底手段本身：坏句柄给出原因而不是抛异常，超时的调用能被丢下。
+    """
+
+    assert winapi.is_responding(0) is False
+    assert winapi.is_responding(0xDEAD) is False
+    assert winapi.has_content(0) is False
+
+    ok, reason = winapi.window_health(0)
+    assert ok is False and reason, "坏句柄要给出原因"
+    ok, reason = winapi.window_health(0xDEAD)
+    assert ok is False and reason, "野句柄要给出原因"
+
+    # 永远不返回的调用，到点必须能被丢下。
+    started = time.monotonic()
+    finished, value = winapi._bounded_call(time.sleep, 0.2, 5.0)
+    elapsed = time.monotonic() - started
+    assert finished is False, "超时的调用不该被当成已完成"
+    assert value is None
+    assert elapsed < 1.0, f"应该 0.2 秒就放弃，实际等了 {elapsed:.2f} 秒"
+
+    # 正常返回的调用要能拿到结果。
+    finished, value = winapi._bounded_call(lambda a, b: a + b, 1.0, 2, 3)
+    assert finished is True and value == 5
+
+    # 死句柄上切前台不能卡住，也不能抛。
+    started = time.monotonic()
+    assert winapi.ensure_foreground(0xDEAD, budget=0.5) is False
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0, f"死句柄上不该耗这么久：{elapsed:.2f} 秒"
+
+    # AppSpec 的体检在坏句柄上要给原因，不能抛。
+    spec = apps.codex_app({})
+    ok, reason = spec.wait_healthy(0xDEAD, timeout=0.2, poll=0.05)
+    assert ok is False and reason, "体检失败必须带原因，否则界面只能报「没反应」"
+
+    # 真窗口上只验形状：结论取决于当时屏幕上是什么，不适合当断言。
+    foreground = winapi.foreground_window()
+    if foreground:
+        healthy, detail = winapi.window_health(foreground)
+        assert isinstance(healthy, bool)
+        assert isinstance(detail, str)
+
+
+def test_visual_task() -> None:
+    """用模拟窗口跑完整任务，不向桌面注入输入。"""
+    from unittest.mock import Mock, patch
+    from . import automation, locator
+    events = []
+    runner = automation.Runner({}, lambda *_: None, emit=lambda _, e: events.append(e))
+    rect = dict(left=5, top=10, width=1000, height=700)
+    frame = locator.Frame(42, rect, make_bitmap(1000, 700, (20, 20, 20), []))
+    box = Rect(250, 520, 950, 610)
+    slot = Rect(900, 560, 934, 594)
+    runner._frame = Mock(return_value=frame)
+    runner._find_window = Mock(return_value={"hwnd": 42})
+    runner._capture = Mock(return_value=frame.bitmap)
+    runner._wait_change = Mock(return_value=(True, None))
+    runner._open_search = Mock(side_effect=AssertionError("不应打开搜索"))
+    loc = Mock()
+    loc.composer.return_value = (box, "识别")
+    loc.composer_is_empty.side_effect = [False, True]
+    loc.send_slot.side_effect = [(slot, vision.SEND_SLOT_MIC)] + [(slot, vision.SEND_SLOT_SEND)] * 2
+    runner._locator = Mock(return_value=loc)
+    with patch.object(automation, "winapi") as api, patch.object(automation.time, "sleep"), \
+            patch.object(vision, "detect_sidebar_right", return_value=210), \
+            patch.object(ocr, "recognize", return_value=[ocr.OcrLine("项目 6", 35, 64, 100, 25)]):
+        api.get_client_rect.return_value = rect
+        api.point_to_root_window.return_value = 42
+        api.get_process_path.return_value = "Example.exe"
+        api.foreground_window.return_value = 42
+        api.is_minimized.return_value = False
+        api.is_cloaked.return_value = False
+        api.is_topmost.return_value = False
+        api.ensure_foreground.side_effect = [False, True]
+        api.get_clipboard_text.return_value = ""
+        assert runner._current_title(frame, "项目 60") is None
+        assert runner._dropped_match("Website 6 20261226 Big", "Website 6 20261227 Big") == 0
+        with patch.object(runner, "_chat_title_lines", return_value=[
+                ocr.OcrLine("项目", 235, 64, 50, 25), ocr.OcrLine("6", 296, 65, 15, 23)]):
+            assert runner._current_title(frame, "项目 6") == Rect(235, 64, 311, 89)
+            assert runner._current_title(frame, "项目") is None
+        result = runner.run_task(dict(content="继续", conversation_title="项目 6"))
+        assert result.ok and api.ensure_foreground.call_count == 2
+        api._bounded_call.assert_called_once()
+        api.ctrl_v.assert_called_once()
+        assert api.click.call_count == 2
+        api.press_enter.assert_not_called()
+        assert any(e.get("kind") == "title" for e in events)
+        assert {e["index"] for e in events if e["action"] == "progress"} == set(range(1, 8))
+
+
+def test_before_paste() -> None:
+    from unittest.mock import Mock, patch
+    from . import automation, locator
+    box = Rect(250, 520, 950, 610)
+    frame = locator.Frame(42, dict(left=0, top=0, width=1000, height=700),
+                          make_bitmap(1000, 700, (20, 20, 20), []))
+    runner = automation.Runner({}, lambda *_: None)
+    runner._frame = Mock(return_value=frame)
+    runner._find_window = Mock(return_value={"hwnd": 42})
+    runner._activate = Mock(return_value=42)
+    runner._resolve_composer = Mock(return_value=(frame, box, "识别"))
+    runner._wait_send_ready = Mock(return_value=(frame, box, None, vision.SEND_SLOT_PAUSE))
+    loc = Mock()
+    loc.composer_is_empty.return_value = False
+    runner._locator = Mock(return_value=loc)
+    with patch.object(automation, "winapi") as api, patch.object(automation.time, "sleep"):
+        api.foreground_window.return_value = 0
+        api.get_clipboard_text.return_value = None
+        for kind, reason in ((vision.SEND_SLOT_PAUSE, "仍在生成"), (vision.SEND_SLOT_SEND, "草稿")):
+            loc.send_slot.return_value = (None, kind)
+            try:
+                runner.run_task(dict(content="继续"))
+                assert False, "不应进入粘贴"
+            except automation.AutomationError as exc:
+                assert reason in str(exc)
+            assert not runner.pasted and not runner.sent
+            api.ctrl_v.assert_not_called()
+        api.foreground_window.return_value = 43
+        api.get_process_path.return_value = "Other.exe"
+        runner._current_title = Mock(return_value=None)
+        runner._open_search = Mock()
+        try:
+            runner._switch_conversation(42, "示例")
+            assert False, "切走后不应操作搜索框"
+        except automation.AutomationError:
+            runner._open_search.assert_not_called()
+        with patch("threading.Timer") as timer:
+            task = dict(id="sample", retry_limit=2, retry_delay=15)
+            Scheduler._maybe_retry(Mock(), task, "仍在生成", 0, runner)
+            timer.return_value.start.assert_called_once()
+            runner.pasted = True
+            Scheduler._maybe_retry(Mock(), task, "有草稿", 0, runner)
+            timer.return_value.start.assert_called_once()
+
+
+def test_visual_uncertainty() -> None:
+    from unittest.mock import Mock, patch
+    from . import automation
+    runner = automation.Runner({}, lambda *_: None)
+    box = Rect(0, 0, 300, 120)
+    frame = Mock()
+    runner._frame = Mock(return_value=frame)
+    loc = Mock()
+    loc.composer.return_value = (box, "识别")
+    loc.composer_is_empty.return_value = None
+    loc.send_slot.return_value = (None, vision.SEND_SLOT_UNKNOWN)
+    runner._locator = Mock(return_value=loc)
+    with patch.object(automation, "winapi") as api, patch.object(automation.time, "sleep"), \
+            patch.object(ocr, "recognize") as read:
+        api.input_desktop_active.return_value = False
+        try:
+            runner._activate({"hwnd": 42})
+            assert False, "桌面不可交互时必须停止"
+        except automation.AutomationError:
+            api.ensure_foreground.assert_not_called()
+        api.input_desktop_active.return_value = True
+        api.foreground_window.return_value = 42
+        api.is_minimized.return_value = False
+        read.return_value = [ocr.OcrLine("继续", 1, 1, 50, 20)]
+        assert runner._composer_holds(frame, box, "继续") is True
+        assert runner._composer_holds(frame, box, "继续写") is False
+        for lines in (read.return_value, []):
+            read.return_value = lines
+            try:
+                runner._verify_delivery(42, box, "继续")
+                assert False, "残留草稿或无证据不能判成成功"
+            except automation.AutomationError:
+                api.press_enter.assert_not_called()
+        api.foreground_window.return_value = 43
+        api.get_process_path.return_value = "Other.exe"
+        try:
+            runner._paste(42, frame, box)
+            assert False, "失去焦点不能粘贴"
+        except automation.AutomationError:
+            api.click.assert_not_called()
+            api.ctrl_v.assert_not_called()
+
+
+def test_self_occlusion() -> None:
+    from unittest.mock import patch
+    from . import automation
+    rect = dict(left=0, top=0, right=900, bottom=600, width=900, height=600)
+    with patch.object(winapi, "is_window", return_value=True), \
+            patch.object(winapi, "is_minimized", return_value=False), \
+            patch.object(winapi, "is_cloaked", return_value=False), \
+            patch.object(winapi, "get_window_rect", return_value=rect), \
+            patch.object(winapi, "root_window", return_value=42), \
+            patch.object(winapi, "point_to_root_window", return_value=15), \
+            patch.object(winapi, "window_pid", return_value=456):
+        assert winapi.exposed_ratio(42, ignore_pid=456) == 1
+        assert winapi.exposed_ratio(42, ignore_pid=123) == 0
+        assert winapi.exposed_ratio(42) == 0
+        runner = automation.Runner({}, lambda *_: None)
+        with patch.object(runner, "_require_focus"), patch.object(winapi, "click") as click:
+            try:
+                runner._click(42, (300, 400))
+                assert False
+            except automation.AutomationError:
+                click.assert_not_called()
+
+
+def test_retry_change() -> None:
+    from unittest.mock import Mock, patch
+    store = Mock()
+    task = dict(id="a", enabled=False, status="failed", content="原文")
+    store.get.return_value = dict(task, content="修改后")
+    engine = Scheduler(store, Mock())
+    with patch("cuerelay_app.scheduler.Runner") as run:
+        engine._execute("a", "retry", 1, task)
+        store.get.return_value = task
+        engine.set_paused(True)
+        engine._execute("a", "retry", 1, task)
+        engine.stop()
+        engine._execute("a", "retry", 1, task)
+        run.assert_not_called()
+        store.update_task.assert_not_called()
+
+
+def test_outlined_layouts() -> None:
+    """覆盖双主题、宽屏、侧栏收起、右栏独立和多行输入。无 OCR 或历史坐标。"""
+    from . import automation, locator
+    for width, height, left, right, box_width, box_height in (
+            (3840, 2115, 631, 3380, 1106, 548),
+            (1440, 900, 260, 1440, 760, 108),
+            (1280, 720, 0, 970, 640, 252),
+            (880, 600, 0, 880, 490, 82)):
+        for light in (True, False):
+            bg = (254, 251, 254) if light else (24, 24, 26)
+            edge = (232, 229, 231) if light else (52, 52, 56)
+            ink = (40, 40, 45) if light else (230, 228, 225)
+            panels = []
+            for x in (left, right):
+                if 0 < x < width:
+                    panels.append(((x, 0, x+1, height), edge))
+            x = (left + right - box_width)//2
+            y = height - 22 - box_height
+            end, floor = x+box_width, y+box_height
+            panels.extend([((x+12,y,end-12,y+1), edge),
+                           ((x+12,floor-1,end-12,floor), edge),
+                           ((x,y+12,x+1,floor-12), edge),
+                           ((end-1,y+12,end,floor-12), edge)])
+            for row in range(y+15, floor-50, 26):
+                panels.append(((x+32,row,end-105,row+6), ink))
+            panels.extend([((end-48,floor-48,end-12,floor-12), (40, 95, 200)),
+                           ((end-31,floor-39,end-28,floor-21), (252,252,252))])
+            bitmap = make_bitmap(width,height,bg,panels)
+            assert vision.detect_chat_bounds(bitmap) == (left,right), vision.detect_chat_bounds(bitmap)
+            box = vision.detect_composer(bitmap)
+            assert box == Rect(x,y,end,floor), (width,light,box)
+            slot = vision.detect_send_slot(bitmap,box)
+            assert slot and vision.send_slot_kind(bitmap,slot) == vision.SEND_SLOT_SEND
+            if left:
+                frame = locator.Frame(0,dict(width=width,height=height), make_bitmap(
+                    width,180,bg,[((left-58,73,left-38,93),ink)]))
+                assert automation.Runner._icon_in_band(frame,left,60,110) == (left-48,83)
+            if width == 3840 and light:
+                masked = make_bitmap(width,height,bg,panels+[
+                    ((x-150,y-100,end+120,floor-143), (240,240,240)),
+                    ((x-150,floor-144,end+120,floor-143), (180,180,180))])
+                lower, complete = vision.outlined_composer(masked,(left,right))
+                assert lower and not complete, lower
+                frame = locator.Frame(0,dict(width=width,height=height),masked)
+                assert locator.Locator({},lambda *_:None).composer(frame) == (None,"局部遮挡")
+
+
+def test_toolbar_and_title_ocr() -> None:
+    from unittest.mock import patch
+    from . import automation, locator
+    runner = automation.Runner({}, lambda *_: None)
+    bg, fg = (252, 251, 252), (32, 32, 32)
+    lines = [ocr.OcrLine("O", 10, 6, 11, 16), ocr.OcrLine("Full access", 120, 65, 100, 16)]
+    text = "项目 6 20261227"
+    title = ocr.OcrLine(text+" v", 265, 67, 234, 20)
+    glyph = [((489+i,72+i,499-i,73+i),fg) for i in range(5)]
+    rect = dict(left=0,top=0,width=900,height=650)
+    frame = locator.Frame(0,rect,make_bitmap(900,650,bg,glyph))
+    with patch.object(vision, "detect_sidebar_right", return_value=240), \
+            patch.object(runner, "_chat_title_lines", return_value=[title]):
+        assert runner._current_title(frame,text)
+        assert not runner._current_title(frame,"项目 6 20261228")
+        blank = locator.Frame(0,rect,make_bitmap(900,650,bg,[]))
+        assert not runner._current_title(blank,text)
+        assert runner._current_title(blank,text+" v")
+    loc = locator.Locator({},lambda *_:None)
+    box = Rect(260,510,810,630)
+    with patch.object(ocr,"available",return_value=True), patch.object(ocr,"recognize") as read:
+        read.return_value = lines
+        assert loc.composer_is_empty(frame,box) is False
+        read.return_value = [ocr.OcrLine("work vvith Codex",15,10,150,20)]
+        assert loc.composer_is_empty(frame,box) is True
+        read.return_value = [ocr.OcrLine("Please send a message about this",15,10,300,20)]
+        assert loc.composer_is_empty(frame,box) is False
+
+
+def test_target_identity() -> None:
+    from unittest.mock import patch
+    from . import automation
+    settings = dict(target_window_hwnd=999, target_window_title="ChatGPT")
+    main = dict(hwnd=3, pid=12345, process_name="ChatGPT.exe", title="项目 A",
+                rect=dict(width=1200, height=800), visible=True)
+    second = dict(main, hwnd=4, rect=dict(width=1500, height=950))
+    tool = dict(main, hwnd=5, title="ChatGPT")
+    mini = dict(main, hwnd=6, visible=False, minimized=True)
+    with patch.object(winapi, "find_processes", return_value=[]), \
+            patch.object(winapi, "foreground_window", return_value=3), \
+            patch.object(winapi, "windows_for_process", return_value=[tool, second, mini, main]) as windows, \
+            patch.object(winapi, "is_tool_window", side_effect=lambda h: h==5), \
+            patch.object(winapi, "find_target_window", side_effect=AssertionError("不应匹配网页标题")):
+        assert apps.locate_target(settings) == main
+        assert automation.Runner(settings, lambda *_: None)._locate_target() == main
+        assert apps.locate_target(dict(settings,target_window_hwnd=4)) == second
+        assert apps.locate_target({},exclude_hwnd=3) == second
+        windows.return_value = [mini]
+        assert apps.locate_target({}) == mini
+        assert apps.codex_app({}).presence()[0] == "已最小化"
+        windows.side_effect = lambda stem,*args: [] if stem=="ChatGPT" else [
+            dict(main,process_path=r"C:\app\resources\codex.exe")]
+        assert apps.locate_target({}) is None
+        windows.side_effect = lambda stem,*args: [] if stem=="ChatGPT" else [
+            dict(main,process_path=r"C:\app\Codex.exe")]
+        assert apps.locate_target({})["hwnd"] == 3
+
+
+def test_activation_recovery() -> None:
+    from unittest.mock import Mock, patch
+    spec = apps.AppSpec("codex","模拟应用","test",aumid="test!App")
+    old = dict(hwnd=7, visible=True)
+    current = dict(hwnd=8, visible=True)
+    with patch.object(apps,"winapi") as api, patch.object(spec,"windows") as windows, \
+            patch.object(spec,"launch") as launch, patch.object(spec,"_bring_forward") as activate, \
+            patch.object(spec,"_diagnose",return_value="旧句柄已失效"):
+        api.is_tool_window.return_value = False
+        api.foreground_window.return_value = 8
+        api.window_by_hwnd.return_value = current
+        windows.side_effect = [[old],[current]]
+        activate.side_effect = [False,True]
+        assert spec.ensure_visible(1) == current
+        launch.assert_not_called()
+        windows.side_effect = [[],[],[current]]
+        activate.side_effect = None
+        activate.return_value = True
+        launch.return_value = True
+        assert spec.ensure_visible(1,.05) == current
+        launch.assert_called_once()
+        windows.side_effect = None
+        windows.return_value = []
+        launch.reset_mock()
+        launch.return_value = False
+        assert spec.ensure_visible(1,.05) is None
+        launch.assert_called_once()
+        api.input_desktop_active.return_value = False
+        launch.reset_mock()
+        assert spec.ensure_visible(1) is None
+        launch.assert_not_called()
+    with patch.object(apps,"target_app") as app:
+        for settings in (dict(auto_launch_target=False),dict(target_keywords="custom-app")):
+            try:
+                apps.recover_target(settings)
+                assert False
+            except RuntimeError:
+                app.assert_not_called()
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("颜色众数", test_modal_color),
     ("输入框识别", test_composer_detection),
@@ -1740,6 +2112,16 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("OCR 掉中文匹配", test_dropped_cjk_match),
     ("放大镜定位", test_magnifier_band),
     ("路径清理", test_tidy_path),
+    ("状态忽略自身、点击检查遮挡", test_self_occlusion),
+    ("过期重试不执行修改后的任务", test_retry_change),
+    ("下拉箭头与底栏图标 OCR 误读", test_toolbar_and_title_ocr),
+    ("双主题、四种分栏、同色边框和遮挡", test_outlined_layouts),
+    ("目标身份、锁定、最小化和辅助进程", test_target_identity),
+    ("句柄重建、单次唤醒和系统拒绝", test_activation_recovery),
+    ("窗口探活与限时", test_window_health_bounded),
+    ("前台恢复、标题直达与七步浮层", test_visual_task),
+    ("桌面、短消息、焦点和重复发送保护", test_visual_uncertainty),
+    ("生成超时、草稿、搜索失焦和重试边界", test_before_paste),
 ]
 
 

@@ -21,9 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from . import winapi
+from . import config, winapi
 
-WINDOWS_APPS = "windowsapps"
 
 
 def _log_nothing(_level: str, _message: str) -> None:
@@ -94,11 +93,22 @@ class AppSpec:
         # 可见的排前面：收进托盘时句柄还在，但用户要的是那个能看见的窗口。
         # 工具窗口排到最后：Codex 常驻一个 1225x2115 的 TOOLWINDOW，比主窗口
         # 还大，按面积排序会把它当主窗口，之后每一步都在往空气里点。
+        if self.key == "codex" and not found:
+            # 兼容主程序名为 Codex.exe 的安装，只认 GUI，排除 resources 下的 CLI。
+            found = [item for item in winapi.windows_for_process("Codex", CODEX_FOLDER, include_hidden)
+                     if str(item.get("process_path", "")).casefold().endswith(r"\app\codex.exe")]
+        if self.key == "target" and self.path:
+            found = [item for item in found if os.path.normcase(item.get("process_path") or "") == os.path.normcase(self.path)]
+        active = winapi.foreground_window()
         found.sort(
             key=lambda item: (
-                not item.get("visible", True),
                 winapi.is_tool_window(int(item["hwnd"])),
-                -int(item["rect"]["width"]),
+                not item.get("visible", True),
+                bool(item.get("cloaked")),
+                not bool(item.get("visible") or item.get("minimized")),
+                item["hwnd"] != active,
+                not bool(item.get("title")),
+                -int(item["rect"]["width"]) * int(item["rect"]["height"]),
             )
         )
         return found
@@ -117,8 +127,9 @@ class AppSpec:
         return None
 
     def status(self) -> str:
-        if self.window() is not None:
-            return "运行中"
+        window = self.window()
+        if window is not None:
+            return "已最小化" if window.get("minimized") else "运行中"
         if self.running():
             return "在后台"
         return "未运行"
@@ -133,16 +144,17 @@ class AppSpec:
 
         window = self.window()
         if window is None:
-            return ("在后台" if self.running() else "未运行"), (
-                "warning" if self.running() else "text_3"
-            )
+            return ("在后台", "warning") if self.running() else ("未运行", "text_3")
+        if window.get("minimized"):
+            return "已最小化", "warning"
         hwnd = int(window.get("hwnd") or 0)
         if not hwnd:
             return "运行中", "success"
         rect = winapi.get_client_rect(hwnd)
         if rect and rect["width"] > 8 and rect["height"] > 8:
-            center = (rect["left"] + rect["width"] // 2, rect["top"] + rect["height"] // 2)
-            if winapi.point_to_root_window(*center) != hwnd:
+            # 状态页本身覆盖目标是正常的。只在状态展示中忽略本进程，
+            # 真正截图和点击仍检查目标是否可见。
+            if winapi.exposed_ratio(hwnd, ignore_pid=os.getpid()) < 0.6:
                 return "运行中 · 被遮挡", "warning"
         return "运行中", "success"
 
@@ -168,49 +180,89 @@ class AppSpec:
     # -- 前置 ----------------------------------------------------------
 
     def ensure_visible(self, timeout: float = 40.0, poll: float = 0.5) -> Optional[dict[str, Any]]:
-        """把应用拉到前台；没开就启动，收进托盘就恢复。
+        """先恢复已有主窗口，重新枚举，再按需发送一次系统激活请求。"""
+        deadline = time.monotonic() + max(.5, timeout)
+        tried = set()
+        requested = False
+        reason = "尚未出现主窗口"
+        while time.monotonic() < deadline:
+            if winapi.input_desktop_active() is False:
+                self.log("error", "当前桌面无法接收输入，已停止前置。")
+                return None
+            candidates = [item for item in self.windows(True)
+                          if not winapi.is_tool_window(int(item["hwnd"]))]
+            window = next((item for item in candidates if item["hwnd"] not in tried), None)
+            if window:
+                hwnd = int(window["hwnd"])
+                tried.add(hwnd)
+                state = window_state(window)
+                self.log("info", f"{self.label} · {state} · HWND={hwnd} · 尝试前置")
+                if not window.get("visible", True):
+                    # 恢复卡住的进程不能阻塞整个调度线程。
+                    winapi._bounded_call(winapi.show_window, .8, hwnd, winapi.SW_RESTORE)
+                if self._bring_forward(hwnd):
+                    current = winapi.window_by_hwnd(hwnd)
+                    if (current and current.get("visible") and winapi.foreground_window() == hwnd
+                            and (not window.get("pid") or winapi.window_pid(hwnd) == window["pid"])):
+                        self.log("info", f"{self.label} 已在前台 · HWND={hwnd}")
+                        return current
+                reason = self._diagnose(hwnd) or "未取得前台焦点"
+                self.log("warning", f"{self.label} 前置未完成 · {reason}，重新枚举主窗口。")
+                continue
+            if not requested:
+                self.log("info", f"{self.label} · 匹配进程 {len(self.processes())} 个 · "
+                         f"主窗口 {len(candidates)} 个 · 检查系统启动入口")
+                # 普通 exe 可能多开。MSIX 的应用标识可请求系统唤醒已有实例。
+                if candidates and not self.aumid:
+                    break
+                if not self.launch():
+                    return None
+                requested = True
+                tried.clear()
+            elif candidates:
+                # 已有句柄在启动过程中仍可能被替换，短暂等待新句柄。
+                deadline = min(deadline, time.monotonic()+2.0)
+                for item in candidates:
+                    if item["hwnd"] == winapi.foreground_window() and item.get("visible"):
+                        return item
+            time.sleep(max(.05, min(poll, max(0, deadline-time.monotonic()))))
+        self.log("error", f"{self.label} 未就绪 · {reason} · 候选窗口 {len(tried)} 个。")
+        return None
 
-        返回最终拿到的窗口信息，失败返回 None。窗口已经存在时不会再启动
-        一个新实例——那样会开出两个一模一样的窗口，反而更难收拾。
+    def wait_healthy(
+        self, hwnd: int, timeout: float = 3.0, poll: float = 0.3
+    ) -> tuple[bool, str]:
+        """等窗口进入可用状态；超时就把最后一次的病因带回去。
+
+        "窗口在前台"和"窗口能用"是两件事。刚起来的 Chromium 会先摆出一个
+        只有边框的窗口，再花一两秒把界面画上去；显卡驱动被重置的时候，窗口
+        虽然还在，消息循环却停了。这两种情况下 `ensure_visible()` 都会报
+        成功——因为它的判据只有"存在且在前台"。
+
+        这里补的是那一步：能响应、没被藏起来、没被盖住、客户区确实有内容。
         """
 
-        # 1. 已经有可见窗口：直接前置。
-        window = self.window()
-        if window is not None:
-            if self._bring_forward(int(window["hwnd"])):
-                return window
-            self.log("warning", f"{self.label} 的窗口没能切到前台。")
-            return None
+        hwnd = int(hwnd)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        reason = "窗口状态未知"
+        while True:
+            ok, detail = winapi.window_health(hwnd)
+            if ok:
+                return True, ""
+            reason = detail or reason
+            if time.monotonic() >= deadline:
+                return False, reason
+            time.sleep(max(0.05, poll))
 
-        # 2. 进程在但窗口被收进托盘：恢复那个句柄，比重启快得多（实测 0.04 秒）。
-        hidden = self.window(include_hidden=True)
-        if hidden is not None:
-            hwnd = int(hidden["hwnd"])
-            self.log("info", f"{self.label} 在后台，正在恢复窗口。")
-            winapi.show_window(hwnd, winapi.SW_SHOW)
-            winapi.show_window(hwnd, winapi.SW_RESTORE)
-            if self._bring_forward(hwnd):
-                restored = winapi.window_info(hwnd)
-                rect = winapi.get_window_rect(hwnd)
-                if rect:
-                    restored["rect"] = rect
-                    restored["visible"] = True
-                return restored
-            self.log("warning", f"恢复了 {self.label} 的窗口，但没能切到前台。")
-            return None
+    @staticmethod
+    def _diagnose(hwnd: int) -> str:
+        """失败时说出是哪一种失败，而不是一句"没反应"。"""
 
-        # 3. 没窗口也没进程：启动它，然后等窗口出现。
-        self.launch()
-        deadline = time.time() + max(6.0, timeout)
-        while time.time() < deadline:
-            time.sleep(poll)
-            window = self.window()
-            if window is None:
-                continue
-            if self._bring_forward(int(window["hwnd"])):
-                return window
-        self.log("error", f"等了 {int(timeout)} 秒，{self.label} 的窗口还是没有出现。")
-        return None
+        try:
+            _ok, reason = winapi.window_health(int(hwnd))
+        except Exception:
+            return "无法读取窗口状态"
+        return reason or "窗口响应正常，但系统未授予前台焦点"
 
     @staticmethod
     def _bring_forward(hwnd: int, attempts: int = 2) -> bool:
@@ -276,6 +328,7 @@ class AppSpec:
 # 已知的 Codex 包族名（从安装目录反推失败时的兜底）。
 CODEX_AUMID = "OpenAI.Codex_2p2nqsd0c76g0!App"
 CODEX_PROCESS = "ChatGPT"
+CODEX_FOLDER = "windowsapps\\openai.codex_"
 V2RAY_PROCESS = "v2rayN"
 
 
@@ -284,7 +337,7 @@ def codex_app(settings: dict[str, Any], log: Any = _log_nothing) -> AppSpec:
 
     aumid = str(settings.get("codex_aumid") or "").strip()
     if not aumid:
-        for item in winapi.find_processes(CODEX_PROCESS, WINDOWS_APPS):
+        for item in winapi.find_processes(CODEX_PROCESS, CODEX_FOLDER):
             derived = aumid_from_install_path(str(item.get("path") or ""))
             if derived:
                 aumid = derived
@@ -294,9 +347,88 @@ def codex_app(settings: dict[str, Any], log: Any = _log_nothing) -> AppSpec:
         label="Codex",
         process=CODEX_PROCESS,
         aumid=aumid or CODEX_AUMID,
-        path_contains=WINDOWS_APPS,
+        path_contains=CODEX_FOLDER,
         log=log,
     )
+
+
+def window_state(info: dict[str, Any]) -> str:
+    if info.get("cloaked"):
+        return "系统隐藏"
+    if info.get("minimized"):
+        return "已最小化"
+    if info.get("hidden") or not info.get("visible", True):
+        return "在后台"
+    return "前台" if info["hwnd"] == winapi.foreground_window() else "已打开"
+
+
+def target_app(settings: dict[str, Any], log: Any = _log_nothing) -> AppSpec:
+    path = str(settings.get("target_path") or "").strip()
+    if path:
+        stem = Path(path).stem
+        return AppSpec(key="target", label=stem, process=stem, path=path, log=log)
+    return codex_app(settings, log)
+
+
+def managed_target(settings: dict[str, Any]) -> bool:
+    words = winapi.parse_keywords(str(settings.get("target_keywords") or ""))
+    defaults = winapi.parse_keywords(config.TARGET_DEFAULT_KEYWORDS)
+    return bool(settings.get("target_path")) or set(words).issubset(defaults)
+
+
+def recover_target(settings: dict[str, Any], log: Any = _log_nothing, timeout: float = 20.0) -> dict[str, Any]:
+    if not settings.get("auto_launch_target", True):
+        raise RuntimeError("未能恢复窗口，自动拉起已关闭。")
+    if not managed_target(settings):
+        raise RuntimeError("没有匹配自定义关键词的窗口，未配置对应启动路径。")
+    spec = target_app(settings, log)
+    window = spec.ensure_visible(timeout)
+    if window is None:
+        raise RuntimeError(f"{spec.label} 未能取得前台，请查看本次窗口检查日志。")
+    return window
+
+
+def locate_target(
+    settings: dict[str, Any], exclude_hwnd: int = 0, log: Any = _log_nothing,
+    include_hidden: bool = False,
+) -> Optional[dict[str, Any]]:
+    """设置页、预览和调度共用的只读查找。默认目标优先验证应用包，忽略同名网页。"""
+    locked = int(settings.get("target_window_hwnd") or 0)
+    title = str(settings.get("target_window_title") or "").strip()
+    process = str(settings.get("target_window_process") or "").casefold()
+    words = winapi.parse_keywords(str(settings.get("target_keywords") or ""))
+    if managed_target(settings):
+        spec = target_app(settings, log)
+        candidates = [i for i in spec.windows(include_hidden)
+                      if i["hwnd"] != exclude_hwnd and not winapi.is_tool_window(i["hwnd"])
+                      and i.get("pid") != os.getpid()]
+        if not candidates:
+            return None
+        if locked:
+            for item in candidates:
+                if item["hwnd"] == locked:
+                    return item
+            log("warning", "锁定句柄已经失效，在同一应用内重新定位。")
+        if title:
+            for item in candidates:
+                if item["title"] == title:
+                    return item
+        return candidates[0]
+    if locked:
+        info = winapi.window_by_hwnd(locked)
+        if (info and locked != exclude_hwnd and winapi.window_pid(locked) != os.getpid()
+                and not winapi.is_tool_window(locked) and (include_hidden or info["visible"] or info["minimized"])
+                and (not process or info["process_name"].casefold() == process)
+                and (process or not title or info["title"] == title)):
+            return info
+        log("warning", "原锁定窗口已失效或身份改变，重新查找。")
+    if title:
+        info = winapi.find_window_by_title(title, exclude_hwnd=exclude_hwnd)
+        if info and (not process or info["process_name"].casefold() == process):
+            return info
+    return winapi.find_target_window(words, exclude_hwnd=exclude_hwnd,
+                                    title_hint=settings.get("target_title", ""),
+                                    process_hint=settings.get("target_process", ""))
 
 
 def v2ray_app(settings: dict[str, Any], log: Any = _log_nothing) -> AppSpec:
@@ -467,14 +599,31 @@ def ensure_proxy(
     return False, "v2rayN 没有起来（可能需要管理员权限）"
 
 
-def start_codex(settings: dict[str, Any], log: Any = _log_nothing, timeout: float = 40.0) -> Optional[dict[str, Any]]:
-    """把 Codex 拉到前台：先确保代理，再确保窗口。"""
+def start_codex(
+    settings: dict[str, Any],
+    log: Any = _log_nothing,
+    timeout: float = 40.0,
+    settle: float = 3.0,
+) -> Optional[dict[str, Any]]:
+    """把 Codex 拉到前台：先确保代理，再确保窗口，最后确认窗口真的能用。
+
+    最后一步不能省。`ensure_visible` 只认"窗口存在且在前台"，可"在前台"和
+    "能用"是两件事——进程假死、显卡驱动重置、界面还没画完，它一律看不出来，
+    照样报成功。返回的窗口字典里带一个 health 字段说明体检结果，调用方据此
+    决定是报"已就绪"还是报"窗口无响应"。
+    """
 
     if bool(settings.get("launch_v2ray_first", True)):
         ok, message = ensure_proxy(settings, log)
         if not ok:
             log("warning", f"代理没有就绪：{message}。仍尝试启动 Codex。")
-    return codex_app(settings, log).ensure_visible(timeout)
+    spec = codex_app(settings, log)
+    window = spec.ensure_visible(timeout)
+    if window is None:
+        return None
+    healthy, reason = spec.wait_healthy(int(window["hwnd"]), settle)
+    window["health"] = {"ok": healthy, "reason": reason}
+    return window
 
 
 def tidy_path(text: str) -> str:

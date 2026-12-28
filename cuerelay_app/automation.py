@@ -2,8 +2,7 @@
 """执行流水线。
 
 与 1.x 的关键区别：不再"点一下再睡一会儿然后祈祷成功"，而是每一步都验证。
-粘贴后确认输入框像素真的变了，发送后确认输入框真的清空了；任一步没有
-发生变化就重试一次，仍然失败则明确报错，而不是静默失败。
+粘贴后比对画面，发送后核对占位文字和按钮状态。结果未知时避免重复提交。
 """
 
 from __future__ import annotations
@@ -55,6 +54,7 @@ class Runner:
         # 是否已经把内容交给目标应用。失败重试要靠它判断"重来一次会不会发两遍"：
         # 发送动作一旦发生，再重试就可能让同一个提示词发出去两次。
         self.sent = False
+        self.pasted = False
 
     # -- 浮层 ----------------------------------------------------------
 
@@ -118,9 +118,12 @@ class Runner:
 
         self._overlay("pulse", point=(int(point[0]), int(point[1])))
 
-    def _click(self, point: tuple[int, int]) -> None:
+    def _click(self, hwnd: int, point: tuple[int, int]) -> None:
         """点一个屏幕坐标，顺手在浮层上留个回执。"""
 
+        self._require_focus(hwnd, "点击前")
+        if winapi.point_to_root_window(*point) != hwnd:
+            raise AutomationError("点击位置被其他窗口覆盖，已停止以免误点。")
         winapi.click(point)
         self._overlay_pulse(point)
 
@@ -198,43 +201,7 @@ class Runner:
         return previous
 
     def _locate_target(self) -> Optional[dict[str, Any]]:
-        """按"锁定的窗口 → 锁定的标题 → 关键词"的顺序找目标。"""
-
-        locked = int(self.settings.get("target_window_hwnd") or 0)
-        if locked:
-            info = winapi.window_by_hwnd(locked)
-            if info is not None:
-                return info
-            self.log("warning", "锁定的目标窗口已经不在了，改回按关键词找。")
-        title_lock = str(self.settings.get("target_window_title") or "").strip()
-        if title_lock:
-            info = winapi.find_window_by_title(title_lock, exclude_hwnd=self.exclude_hwnd)
-            if info is not None:
-                return info
-            self.log("warning", f"没有标题含「{title_lock}」的窗口，改回按关键词找。")
-
-        keywords = winapi.parse_keywords(str(self.settings.get("target_keywords") or ""))
-        return winapi.find_target_window(
-            keywords,
-            exclude_hwnd=self.exclude_hwnd,
-            title_hint=str(self.settings.get("target_title") or ""),
-            process_hint=str(self.settings.get("target_process") or ""),
-        )
-
-    def _target_app(self) -> Optional[apps.AppSpec]:
-        """目标应用的启动方式。填了自定义路径就按路径启动，否则按 Codex 处理。"""
-
-        path = str(self.settings.get("target_path") or "").strip()
-        if path:
-            stem = Path(path).stem or "target"
-            return apps.AppSpec(
-                key="target",
-                label=stem,
-                process=stem,
-                path=path,
-                log=self.log,
-            )
-        return apps.codex_app(self.settings, self.log)
+        return apps.locate_target(self.settings, self.exclude_hwnd, self.log)
 
     def _find_window(self) -> dict[str, Any]:
         """找目标窗口；没开就按设置把它拉起来。
@@ -248,29 +215,68 @@ class Runner:
         if window is not None:
             return window
 
-        if not bool(self.settings.get("auto_launch_target", True)):
-            raise AutomationError("没有找到目标窗口。请先打开目标应用，或在设置中调整关键词。")
+        self.log("info", "没有可见主窗口，检查托盘、后台进程和启动入口。")
+        try:
+            return apps.recover_target(self.settings, self.log)
+        except RuntimeError as exc:
+            raise AutomationError(str(exc)) from exc
 
-        spec = self._target_app()
-        if spec is None:
-            raise AutomationError("没有找到目标窗口，也没有可用的启动方式。")
-        self.log("info", f"目标应用没有在前台可见，正在拉起 {spec.label}。")
-        window = spec.ensure_visible()
-        if window is None:
-            raise AutomationError(
-                f"没能把 {spec.label} 拉到前台，已停止以避免误输入。"
-                "如果它需要管理员权限，请先手动启动一次。"
-            )
-        self.log("info", f"已前置 {spec.label}：{window.get('title') or ''}")
-        return window
+    @staticmethod
+    def _check_desktop() -> None:
+        if winapi.input_desktop_active() is False:
+            raise AutomationError("当前桌面不接收输入，未操作窗口。请在可交互的桌面运行。")
+
+    @staticmethod
+    def _focus_info(hwnd: int) -> str:
+        active = winapi.foreground_window()
+        process = Path(winapi.get_process_path(active)).name if active else "无"
+        return f"目标 HWND={hwnd}，前台={process or '未知'} HWND={active}"
+
+    def _require_focus(self, hwnd: int, stage: str) -> None:
+        self._check_desktop()
+        if (winapi.foreground_window() != hwnd or not winapi.is_foreground_usable(hwnd)
+                or winapi.is_minimized(hwnd)):
+            raise AutomationError(f"{stage}窗口不可用。{self._focus_info(hwnd)}")
 
     def _activate(self, window: dict[str, Any]) -> int:
+        try:
+            return self._activate_once(window)
+        except AutomationError:
+            self._check_desktop()
+            if (not self.settings.get("auto_launch_target", True)
+                    or not apps.managed_target(self.settings)
+                    or self.settings.get("target_window_hwnd")):
+                raise
+            self.log("warning", "当前窗口无法激活，重新检查应用主窗口。")
+            try:
+                fresh = apps.recover_target(self.settings, self.log)
+            except RuntimeError as exc:
+                raise AutomationError(str(exc)) from exc
+            window.update(fresh)
+            return self._activate_once(window)
+
+    def _activate_once(self, window: dict[str, Any]) -> int:
         hwnd = int(window["hwnd"])
         geometry = None
         if self.settings.get("restore_target_geometry", True):
             geometry = self.settings.get("target_geometry")
+        self._check_desktop()
         if not winapi.ensure_foreground(hwnd, geometry):
-            raise AutomationError("无法把目标窗口切到前台，已停止以避免误输入。")
+            self._check_desktop()
+            if not winapi.is_window(hwnd):
+                raise AutomationError("激活期间目标窗口已关闭。")
+            if not winapi.is_responding(hwnd):
+                raise AutomationError("目标窗口无响应，等待下次调度重试。")
+            if winapi.is_cloaked(hwnd):
+                raise AutomationError("目标窗口被系统隐藏，无法读取当前桌面上的画面。")
+            self.log("warning", f"前台激活失败，尝试恢复可见性并重新激活。{self._focus_info(hwnd)}")
+            if not winapi.is_topmost(hwnd) and not winapi.is_minimized(hwnd):
+                winapi._bounded_call(winapi.raise_window, 0.8, hwnd)
+            if not winapi.ensure_foreground(hwnd, attempts=2, budget=1.8):
+                self._check_desktop()
+                raise AutomationError(f"未取得前台焦点，已停止输入。{self._focus_info(hwnd)}")
+            self.log("info", "目标窗口已恢复到前台。")
+        self._require_focus(hwnd, "激活后")
         # 窗口大小是活的：用户随手拖一下，所有坐标都变。与其让识别算法去
         # 适应任意大小，不如在动手之前先把窗口摆成已知的形状。
         if self.settings.get("force_window_size", False):
@@ -293,6 +299,8 @@ class Runner:
             "扫描输入框",
         )
         composer, source = self._locator().composer(frame)
+        if source == "局部遮挡":
+            raise AutomationError("输入框上缘被遮挡或超出画面，仅定位到底部工具栏，未点击。")
         if composer is None:
             # 生成回答时输入框会被"停止"按钮顶掉，这时候报"重新识别目标"
             # 会把人引到错误的方向。先说清楚可能是哪种情况。
@@ -356,16 +364,54 @@ class Runner:
         height = int(min(frame.height, max(180, frame.height * 0.18)))
         region = Rect(edge + 2, 0, min(frame.width, edge + 1200), height)
         crop = frame.bitmap.crop(region.left, region.top, region.right, region.bottom)
-        lines = [line for line in ocr.recognize(crop) if line.width >= 40]
+        lines = [line for line in ocr.recognize(crop) if line.width >= 12 and line.text.strip()]
         return [
             ocr.OcrLine(line.text, region.left + line.left, region.top + line.top, line.width, line.height)
             for line in lines
         ]
 
+    def _current_title(self, frame: locator.Frame, title: str) -> Optional[Rect]:
+        """快速路径只接受主栏顶部第一行完整标题，不用搜索结果的模糊匹配。"""
+        edge = vision.detect_sidebar_right(frame.bitmap, 0)
+        if not edge or edge <= 160:
+            return None
+        lines = sorted(self._chat_title_lines(frame), key=lambda line: (line.top, line.left))
+        if not lines:
+            return None
+        first = lines[0]
+        # Windows OCR 有时把中英文、日期和项目编号拆开。只拼同一行紧邻的片段。
+        row = sorted((item for item in lines
+                      if abs(item.top - first.top) <= max(4, first.height // 2)),
+                     key=lambda item: item.left)
+        line = row[0]
+        if line.left - edge > 180 or line.bottom > min(185, frame.height * 0.20):
+            return None
+        group = [line]
+        for item in row[1:]:
+            if item.left - group[-1].right > max(16, line.height):
+                break
+            group.append(item)
+        text = " ".join(item.text for item in group)
+        observed = " ".join(text.split())
+        expected = " ".join(title.split())
+        last = group[-1]
+        if observed != expected:
+            if observed not in (expected+" v", expected+" V", expected+" ⌄", expected+" ∨"):
+                return None
+            if not vision.trailing_chevron(frame.bitmap, Rect(last.left,last.top,last.right,last.bottom)):
+                return None
+        return Rect(line.left, min(i.top for i in group), last.right, max(i.bottom for i in group))
+
+    @staticmethod
+    def _same_numbers(text: str, title: str) -> bool:
+        # 项目名经常只差一个日期或版本号，不能让掉字容错吞掉这些差异。
+        return re.findall(r"\d+", text) == re.findall(r"\d+", title)
+
     def _conversation_matches(self, frame: locator.Frame, title: str) -> bool:
         if not title:
             return True
-        lines = self._chat_title_lines(frame)
+        lines = [line for line in self._chat_title_lines(frame)
+                 if self._same_numbers(line.text, title)]
         if ocr.find_line(lines, title, 0.9, strict=True) is not None:
             return True
         # 标题栏里那几个中文也可能被 OCR 整段丢掉（`PDF 渲染与 DOCX 处理`
@@ -397,38 +443,46 @@ class Runner:
         except Exception:
             return None
 
-    def _composer_holds(self, hwnd: int, composer: Rect, content: str) -> bool:
-        """输入框里是不是还留着刚粘进去的那段字。
-
-        `composer_is_empty` 只认"占位符回来了"，而占位符是灰的，OCR 经常整个
-        读不到——读不到就返回 False（还有内容），于是一条已经发出去的消息被
-        判成失败，还会再补按一次 Enter。
-
-        这里换个方向问：我们知道自己粘了什么。那段字还在框里，就说明真没发
-        出去；不在了，就说明发出去了。短内容不做这个判断（几个字太容易撞上
-        界面别处的文字），按"还有内容"处理，宁可保守。
-        """
-
+    def _composer_holds(self, frame: locator.Frame, composer: Rect, content: str) -> Optional[bool]:
+        """True 表示仍可见提示词，None 表示没有可用的文字证据。"""
         key = ocr.normalize(content)
-        if len(key) < 8:
-            return True
-        probe = key[: min(len(key), 24)]
+        if not key or composer.height < 40 or composer.width < 120:
+            return None
         try:
-            frame = self._frame(hwnd)
-        except AutomationError:
-            return True
-        region = Rect(composer.left, composer.top, composer.right, composer.bottom)
-        if region.height < 40 or region.width < 120:
-            return True
-        try:
-            crop = frame.bitmap.crop(region.left, region.top, region.right, region.bottom)
+            crop = frame.bitmap.crop(composer.left, composer.top, composer.right, composer.bottom)
             lines = ocr.recognize(crop)
         except Exception:
-            return True
+            return None
         if not lines:
-            return True
+            return None
+        if len(key) < 8:
+            return any(ocr.normalize(line.text) == key for line in lines)
         text = ocr.normalize(" ".join(line.text for line in lines))
-        return self._ordered_overlap(probe, text) >= 0.6
+        return self._ordered_overlap(key[:24], text) >= 0.6
+
+    def _verify_delivery(self, hwnd: int, composer: Rect, content: str) -> None:
+        """只观察发送结果。即使画面延迟，也不重复提交。"""
+        for delay in (0.15, 0.65, 1.2):
+            time.sleep(delay)
+            self._require_focus(hwnd, "校验发送时")
+            frame = self._frame(hwnd)
+            loc = self._locator()
+            current, source = loc.composer(frame)
+            if source == "局部遮挡":
+                raise AutomationError("发送后输入框被遮挡，无法确认结果，未重复提交。")
+            box = current or composer
+            empty = loc.composer_is_empty(frame, box)
+            if empty is True:
+                self.log("info", "发送校验通过，输入框占位文字已恢复。")
+                return
+            held = self._composer_holds(frame, box, content)
+            _, kind = loc.send_slot(frame, box)
+            self.log("info", f"发送校验：按钮={kind}，仍识别到提示词={held}")
+            if held is not True and kind in (vision.SEND_SLOT_MIC, vision.SEND_SLOT_PAUSE):
+                return
+        if held is True:
+            raise AutomationError("输入框仍有本次提示词，未确认发送。已保留草稿，不重复提交。")
+        raise AutomationError("无法确认输入框已清空，发送结果待核实，未重复提交。")
 
     def _wait_send_ready(
         self,
@@ -933,8 +987,13 @@ class Runner:
         narrow, wide = 8, 44
         runs: list[tuple[int, int]] = []
         start = None
+        # 按每行背景亮度找反差。浅色主题的白底不能当作一整行图标。
+        lum = frame.bitmap.lum
+        samples = range(4, right-4, max(1, right//31))
+        baseline = {y: sorted(lum(x, y) for x in samples)[len(samples)//2]
+                    for y in range(top, bottom)}
         for x in range(40, max(41, right - 6)):
-            inked = any(frame.bitmap.lum(x, y) > 90 for y in range(top, bottom))
+            inked = any(abs(lum(x, y) - baseline[y]) > 56 for y in range(top, bottom))
             if inked and start is None:
                 start = x
             elif not inked and start is not None:
@@ -942,11 +1001,14 @@ class Runner:
                 start = None
         if start is not None:
             runs.append((start, max(41, right - 6)))
-        icons = [item for item in runs if narrow <= (item[1] - item[0]) <= wide]
-        if not icons:
-            return None
-        left, end = icons[-1]
-        return ((left + end) // 2, (top + bottom) // 2)
+        for left, end in reversed(runs):
+            if left < right*.58 or not narrow <= end-left <= wide:
+                continue
+            rows = [y for y in range(top, bottom)
+                    if any(abs(lum(x,y)-baseline[y]) > 56 for x in range(left, end))]
+            if rows and narrow <= rows[-1]-rows[0]+1 <= wide:
+                return ((left + end) // 2, (rows[0]+rows[-1]+1)//2)
+        return None
 
     def _section_rows(
         self, lines: list[ocr.OcrLine], top: int, bottom: int, column: int
@@ -1036,7 +1098,7 @@ class Runner:
 
         key = ocr.normalize(title)
         flat = ocr.normalize(text)
-        if not key or not flat:
+        if not key or not flat or not self._same_numbers(text, title):
             return 0.0
         shared = self._ordered_overlap(flat, key) * len(flat)
         # 认出来的字里最多容忍两个对不上的：结果行前面那个对话气泡图标会被
@@ -1203,7 +1265,8 @@ class Runner:
                 "search",
                 "放大镜",
             )
-            self._click(frame.point_to_screen(point))
+            self._require_focus(hwnd, "搜索对话时")
+            self._click(hwnd, frame.point_to_screen(point))
             fresh, box = self._wait_panel(hwnd)
             if box is not None:
                 self._overlay_box(fresh.to_screen(box), "search", "搜索框")
@@ -1214,6 +1277,7 @@ class Runner:
             self.log("warning", "标题栏里没找到放大镜。")
 
         # 键盘兜底。不依赖任何图标位置，窗口怎么改版都不影响。
+        self._require_focus(hwnd, "搜索对话时")
         winapi.ctrl_k()
         fresh, box = self._wait_panel(hwnd, 1.4)
         if box is not None:
@@ -1223,7 +1287,8 @@ class Runner:
 
         # 再点一次：第一次点击有时只是把窗口激活，面板并不弹。
         if point is not None:
-            self._click(frame.point_to_screen(point))
+            self._require_focus(hwnd, "搜索对话时")
+            self._click(hwnd, frame.point_to_screen(point))
             fresh, box = self._wait_panel(hwnd)
             if box is not None:
                 self._overlay_box(fresh.to_screen(box), "search", "搜索框")
@@ -1234,7 +1299,8 @@ class Runner:
         guess = self._magnifier_guess(frame)
         if guess is not None and guess != point:
             self.log("info", "按几何位置再点一次放大镜。")
-            self._click(frame.point_to_screen(guess))
+            self._require_focus(hwnd, "搜索对话时")
+            self._click(hwnd, frame.point_to_screen(guess))
             fresh, box = self._wait_panel(hwnd)
             if box is not None:
                 self._overlay_box(fresh.to_screen(box), "search", "搜索框")
@@ -1281,7 +1347,7 @@ class Runner:
     ) -> None:
         """切到一个对话。
 
-        只走搜索这一条链路：点放大镜 → 输标题 → 在「Chats」分组里点结果 →
+        先核对当前标题，无法确认再搜索：点放大镜 → 输标题 → 在「Chats」分组里点结果 →
         核对标题栏。不去滚侧边栏列表——列表会折叠、会分组、会随历史增长而
         无限变长，翻列表既慢又永远翻不完；搜索是唯一的正解，而且它不依赖
         应用当前停在哪个对话上。
@@ -1289,7 +1355,7 @@ class Runner:
 
         strict = bool(self.settings.get("strict_conversation", True))
         frame = self._frame(hwnd)
-        self.log("info", f"切换对话：{title}")
+        self.log("info", f"核对当前对话：{title}")
 
         def note(text: str, tone: str = "accent") -> None:
             """换一下浮层上那行字，不占新的进度格。"""
@@ -1304,8 +1370,25 @@ class Runner:
         # 浮层要先亮起来。没亮的时候 box()/progress() 都是空操作，下面每一步
         # 画的框会悄悄丢掉——用户看到的就只剩"窗口自己动了几下"。
         self._overlay_show(frame)
-        note("切换对话")
-
+        note("核对当前标题")
+        try:
+            region = Rect(self._sidebar_right(frame, None), 0, frame.width, min(185, frame.height))
+            self._overlay_scan(frame.to_screen(region), "识别当前对话")
+            match = self._current_title(frame, title)
+        except Exception as exc:
+            self.log("warning", f"当前标题识别异常，转入搜索：{exc}")
+            match = None
+        if match:
+            self._require_focus(hwnd, "标题核对后")
+            self._overlay_box(frame.to_screen(match), "title", "当前对话已匹配")
+            note("已在目标对话，跳过搜索", "success")
+            self.log("info", "当前标题完整匹配，跳过搜索和切换。")
+            time.sleep(self.OVERLAY_SETTLE)
+            self._overlay("clear")
+            return
+        note("搜索目标对话")
+        self.log("info", "当前标题未能完整匹配，使用搜索定位。")
+        self._require_focus(hwnd, "搜索前")
         fresh, box = self._open_search(hwnd, frame, note)
         if box is None or fresh is None:
             self._conversation_failed(hwnd, title, strict, "搜索面板打不开")
@@ -1316,22 +1399,28 @@ class Runner:
         time.sleep(self.BOX_DWELL)
         # 点输入框靠左的位置，不点正中：面板右边还压着对话正文，框量得
         # 宽一点窄一点都可能，但贴着左边缘的这一段一定在输入框里。
-        self._click(fresh.point_to_screen((box.left + 120, box.center[1])))
+        self._require_focus(hwnd, "搜索对话时")
+        self._click(hwnd, fresh.point_to_screen((box.left + 120, box.center[1])))
         time.sleep(0.3)
+        self._require_focus(hwnd, "搜索对话时")
         winapi.ctrl_a()
         winapi.set_clipboard_text(title)
+        self._require_focus(hwnd, "搜索对话时")
         winapi.ctrl_v()
         time.sleep(min(self._delay(), 1.2))
         if not self._input_has_title(hwnd, title, box):
             # 没粘进去就再粘一次。以前这里直接往下走，结果是"搜了个空"，
             # 然后报"搜索结果里没有这个对话"——把焦点问题说成了不存在。
             self.log("warning", "搜索框里没看到刚输入的关键词，重新粘贴一次。")
+            self._require_focus(hwnd, "搜索对话时")
             winapi.ctrl_a()
+            self._require_focus(hwnd, "搜索对话时")
             winapi.ctrl_v()
             time.sleep(min(self._delay(), 1.0))
             if not self._input_has_title(hwnd, title, box):
                 # 两次都没进去，说明刚才认的那个"搜索框"不是搜索框。
                 # 这时候绝不能往下点——点下去可能把关键词发到对话里。
+                self._require_focus(hwnd, "搜索对话时")
                 winapi.press_escape()
                 self._conversation_failed(hwnd, title, strict, "关键词没有进入搜索框")
                 return
@@ -1350,7 +1439,8 @@ class Runner:
             )
             self.log("info", f"搜索结果里认出了「{shown}」，点它。")
             time.sleep(self.BOX_DWELL)
-            self._click(frame.point_to_screen(hit.center))
+            self._require_focus(hwnd, "搜索对话时")
+            self._click(hwnd, frame.point_to_screen(hit.center))
             time.sleep(min(self._delay(), 1.2))
             if self._verify_conversation(hwnd, title, 6.0):
                 self.log("info", f"已切换到：{title}")
@@ -1361,13 +1451,18 @@ class Runner:
 
         # 认不出结果时还有一条路：面板里第一条通常已经是高亮的，回车打开它，
         # 再用标题栏核对。核对不上就退回来，不会停在别的对话上。
+        if not self._input_has_title(hwnd, title, box):
+            self._conversation_failed(hwnd, title, strict, "无法确认搜索框仍然打开，已取消回车")
+            return
         note("回车打开第一条", "warning")
+        self._require_focus(hwnd, "搜索对话时")
         winapi.press_enter()
         time.sleep(min(self._delay(), 1.2))
         if self._verify_conversation(hwnd, title, 5.0):
             self.log("info", f"已切换到：{title}（回车打开第一条结果）")
             return
         self.log("warning", "回车打开的不是目标对话。")
+        self._require_focus(hwnd, "搜索对话时")
         winapi.press_escape()
         self._conversation_failed(hwnd, title, strict, "搜索结果里没有这一条")
 
@@ -1465,15 +1560,14 @@ class Runner:
             composer.top + int(composer.height * 0.28),
         )
 
-    def _paste(self, hwnd: int, frame: locator.Frame, composer: Rect, retry: bool = False) -> None:
-        point = self._text_point(composer)
-        if retry:
-            # 再往左下挪一点：第一次点可能只是把窗口激活，光标没进去。
-            point = (point[0], min(composer.bottom - 8, point[1] + 12))
-        self._click(frame.point_to_screen(point))
+    def _paste(self, hwnd: int, frame: locator.Frame, composer: Rect) -> None:
+        self._require_focus(hwnd, "点击输入框前")
+        if winapi.get_client_rect(hwnd) != frame.rect:
+            raise AutomationError("输入框定位后窗口位置发生变化，未粘贴。")
+        self._click(hwnd, frame.point_to_screen(self._text_point(composer)))
         time.sleep(min(self._delay(), 0.5))
-        if winapi.foreground_window() != hwnd and not winapi.ensure_foreground(hwnd):
-            raise AutomationError("目标窗口在粘贴前失去焦点。")
+        self._require_focus(hwnd, "粘贴前")
+        self.pasted = True
         winapi.ctrl_v()
         time.sleep(0.12)
 
@@ -1525,7 +1619,7 @@ class Runner:
         action = str(task.get("action") or "click")
         conversation = str(task.get("conversation_title") or "").strip()
 
-        steps = 3
+        steps = 4
         if conversation:
             steps += 1
         if self.settings.get("verify_paste", True):
@@ -1544,6 +1638,7 @@ class Runner:
                 step_index += 1
             self._overlay_progress(step_index, steps, text, tone, detail)
 
+        self._check_desktop()
         old_clipboard = winapi.get_clipboard_text()
         try:
             saved_cursor = None
@@ -1553,12 +1648,18 @@ class Runner:
                 saved_cursor = None
 
             window = self._find_window()
+            target = int(window["hwnd"])
+            rect = winapi.get_client_rect(target)
+            if rect and not winapi.is_minimized(target):
+                self._overlay("show", rect=rect)
+            advance("检查目标窗口", detail="确认桌面和前台焦点")
+            self.log("info", f"开始前台检查：{window.get('process_name')}，{self._focus_info(target)}")
             hwnd = self._activate(window)
             self.log("info", f"目标窗口：{window.get('title') or window.get('process_name')}")
             time.sleep(min(self._delay(), 0.6))
 
             if conversation:
-                advance("切换对话", detail=f"搜索「{conversation}」")
+                advance("核对当前对话", detail=conversation)
                 self._switch_conversation(hwnd, conversation, advance)
 
             advance("定位输入框", detail="扫描窗口")
@@ -1573,6 +1674,20 @@ class Runner:
             advance("定位输入框", detail=f"已锁定 · {source}", bump=False)
             locator.remember_composer(self.settings, frame, composer)
 
+            advance("检查输入框", detail="检查草稿和生成状态", bump=False)
+            loc = self._locator()
+            slot, kind = loc.send_slot(frame, composer)
+            if kind == vision.SEND_SLOT_PAUSE:
+                advance("等待生成结束", "warning", bump=False, detail="尚未粘贴，可安全重试")
+                self.log("info", "检测到暂停键，等待生成结束后再粘贴。")
+                frame, composer, slot, kind = self._wait_send_ready(hwnd, composer)
+                if kind == vision.SEND_SLOT_PAUSE:
+                    raise AutomationError("目标仍在生成，尚未粘贴。")
+                self._overlay_show(frame)
+                self._overlay_box(frame.to_screen(composer), "composer", "重新定位输入框")
+            if kind == vision.SEND_SLOT_SEND and loc.composer_is_empty(frame, composer) is not True:
+                raise AutomationError("检测到可发送的草稿，为避免追加内容，已停止粘贴。")
+            self.log("info", f"粘贴前检查：按钮={kind}")
             screen_composer = frame.to_screen(composer)
             # 变量在最后一刻展开：定时任务里的 {{date}} 要的是"执行那天"，
             # 而不是当初保存任务那天。{{clipboard}} 用的是替换剪贴板之前的值。
@@ -1594,18 +1709,19 @@ class Runner:
                 advance("校验粘贴", detail="比对输入框画面")
                 changed, _ = self._wait_change(screen_composer, baseline, 4.0)
                 if not changed:
-                    self.log("warning", "输入框没有变化，重试粘贴。")
-                    self._paste(hwnd, frame, composer, retry=True)
-                    self._overlay_quiet(self.OVERLAY_PULSE)
-                    changed, _ = self._wait_change(screen_composer, baseline, 4.0)
-                if not changed:
-                    raise AutomationError("粘贴后输入框没有变化，已停止发送。")
+                    check = self._frame(hwnd)
+                    if self._composer_holds(check, composer, content) is not True:
+                        raise AutomationError("未确认粘贴成功，已停止，避免重复追加。")
+                    self.log("info", "像素变化较小，已通过文字确认粘贴。")
+                self.log("info", "粘贴校验通过。")
             else:
                 time.sleep(min(self._delay(), 1.0))
 
             # 输入框可能因为多行内容而变高，发送前必须重新定位。
             fresh = self._frame(hwnd)
-            grown, _ = self._locator().composer(fresh)
+            grown, source = self._locator().composer(fresh)
+            if source == "局部遮挡":
+                raise AutomationError("粘贴后输入框被遮挡，已保留草稿，未发送。")
             if grown is None:
                 grown = composer
 
@@ -1634,13 +1750,15 @@ class Runner:
                     raise AutomationError(
                         "输入框里没有内容（发送位置还是麦克风），已停止发送。"
                     )
-                if slot is not None:
+                if slot is not None and slot_kind == vision.SEND_SLOT_SEND:
                     send_point = slot.center
                 elif not self._locator().recognition_enabled:
                     # 关掉了识别，只能退回校准锚点。
                     send_point = self._locator().send_point(fresh, grown)
                 else:
-                    self.log("warning", "没认出发送按钮，改用 Enter 发送。")
+                    if self._composer_holds(fresh, grown, content) is not True:
+                        raise AutomationError("无法确认发送箭头和输入内容，已保留草稿。")
+                    self.log("warning", "未确认发送箭头，已核对输入文字，改用 Enter。")
 
             self._overlay_show(fresh)
             self._overlay_box(
@@ -1670,46 +1788,33 @@ class Runner:
             self._overlay_quiet(self.OVERLAY_SETTLE)
             before_send = self._capture(send_region)
             # 从这里开始内容就交出去了：重试可能让同一个提示词发两遍。
+            self._require_focus(hwnd, "发送前")
+            if winapi.get_client_rect(hwnd) != fresh.rect:
+                raise AutomationError("发送前窗口位置发生变化，已保留草稿。")
+            if slot_kind == vision.SEND_SLOT_SEND and screen_send is not None:
+                latest = self._frame(hwnd)
+                button, icon = self._locator().send_slot(latest, grown)
+                if (icon != vision.SEND_SLOT_SEND or button is None
+                        or latest.point_to_screen(button.center) != screen_send):
+                    raise AutomationError("发送按钮位置或图标已变化，已保留草稿。")
+            if before_send is None:
+                raise AutomationError("无法获取发送前画面，已保留草稿。")
+            self.log("info", f"准备提交：按钮={slot_kind}，方式={'点击' if screen_send else 'Enter'}")
             self.sent = True
             if screen_send is not None:
-                self._click(screen_send)
+                self._click(hwnd, screen_send)
             else:
-                if action == "click":
-                    self.log("warning", "未识别到发送按钮，改用 Enter 发送。")
+                self._require_focus(hwnd, "按回车前")
                 winapi.press_enter()
 
             verify_send = bool(self.settings.get("verify_send", True))
             if verify_send:
                 advance("校验发送", detail="等待输入框清空")
                 self._overlay_quiet(self.OVERLAY_PULSE)
-                cleared, _ = self._wait_change(send_region, before_send, 6.0)
-                if not cleared:
-                    self.log("warning", "输入框没有清空，补按一次 Enter。")
-                    winapi.press_enter()
-                    self._overlay_quiet(self.OVERLAY_PULSE)
-                    cleared, _ = self._wait_change(send_region, before_send, 4.0)
-                # 像素变化只能说明"输入框动了"，点中麦克风开始录音也算变化。
-                # 真正的判据是占位符回来——那才代表内容被送走了。
-                #
-                # 但占位符是灰色的，OCR 常常整个读不到。读不到时不能直接判成
-                # "还有内容"：实测消息明明发出去了、对话里也能看到，却因为
-                # 占位符没认出来被判成失败，接着又按一次 Enter。
-                # 这时候拿"我们刚粘进去的那段字还在不在"来判——它比占位符硬：
-                # 发出去了就一定不在了。
-                if self._composer_empty(hwnd, grown) is False:
-                    if self._composer_holds(hwnd, grown, content):
-                        self.log("warning", "输入框里仍然有内容，补按一次 Enter。")
-                        winapi.press_enter()
-                        time.sleep(min(self._delay(), 1.2))
-                    else:
-                        self.log("info", "占位符没认出来，但粘进去的内容已经不在输入框里了，按已发送处理。")
-                if self._composer_holds(hwnd, grown, content):
-                    raise AutomationError(
-                        "发送后输入框里仍有内容，消息没有发出去。"
-                        "目标应用可能暂停了这个对话，或额度已经用尽。"
-                    )
-                if not cleared:
-                    raise AutomationError("发送后输入框没有清空，消息可能没有发出去。")
+                changed, _ = self._wait_change(send_region, before_send, 6.0)
+                if not changed:
+                    self.log("warning", "未检测到明显像素变化，复核占位文字和按钮状态。")
+                self._verify_delivery(hwnd, grown, content)
             else:
                 time.sleep(min(self._delay(), 1.0))
 
@@ -1727,12 +1832,12 @@ class Runner:
                 time.sleep(0.9)
             raise
         finally:
-            if old_clipboard is not None:
+            if old_clipboard is not None and winapi.input_desktop_active() is not False:
                 try:
                     winapi.set_clipboard_text(old_clipboard)
                 except Exception:
                     pass
-            if saved_cursor is not None:
+            if saved_cursor is not None and winapi.input_desktop_active() is not False:
                 try:
                     winapi.move_cursor(saved_cursor)
                 except Exception:

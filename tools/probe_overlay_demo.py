@@ -6,6 +6,7 @@
 事件，60 毫秒拍一张。看的是线怎么收、标签怎么浮出来、卡片落在哪。
 
 用法：
+    python tools/probe_overlay_demo.py --preview  # 仅演示，不截图
     python tools/probe_overlay_demo.py            # 拍一整段
     python tools/probe_overlay_demo.py --hold     # 拍完停住，方便肉眼盯
 """
@@ -25,7 +26,7 @@ from cuerelay_app import imaging, winapi  # noqa: E402
 from cuerelay_app.ui import overlay as overlay_module  # noqa: E402
 from cuerelay_app.ui.theme import Theme  # noqa: E402
 
-OUT = ROOT / "demo"
+OUT = ROOT / "demo" / "overlay-preview"
 INTERVAL = 0.06
 WIDTH = 1000
 HEIGHT = 640
@@ -42,7 +43,7 @@ def build_background(root: tk.Tk) -> tk.Toplevel:
     canvas.pack(fill="both", expand=True)
     canvas.create_rectangle(0, 0, WIDTH, 34, fill="#1D1D22", outline="")
     canvas.create_text(16, 17, text="Codex", anchor="w", fill="#8E8E9A", font=("Segoe UI", 9))
-    canvas.create_text(120, 17, text="Clarify Say", anchor="w", fill="#E6E6EC", font=("Segoe UI", 9))
+    canvas.create_text(260, 64, text="项目进度 · 演示", anchor="w", fill="#E6E6EC", font=("Segoe UI", 9))
     canvas.create_rectangle(0, 34, 210, HEIGHT, fill="#121216", outline="")
     for index in range(9):
         canvas.create_text(
@@ -54,17 +55,18 @@ def build_background(root: tk.Tk) -> tk.Toplevel:
     canvas.create_text(260, 150, text="浮层画在它上面。", anchor="w",
                        fill="#C8C8D2", font=("Segoe UI", 10))
     canvas.create_rectangle(250, 520, 960, 610, fill="#1B1B20", outline="#2E2E36")
-    canvas.create_text(272, 548, text="Ask anything", anchor="w", fill="#5E5E6A",
+    canvas.create_text(272, 548, text="Ask anything", tags="draft", anchor="w", fill="#5E5E6A",
                        font=("Segoe UI", 10))
     canvas.create_oval(900, 560, 936, 596, fill="#3E6BE8", outline="")
+    canvas.create_text(918, 578, text="↑", fill="white", font=("Segoe UI", 13))
     return win
 
 
 def main() -> int:
     winapi.set_dpi_awareness()
-    OUT.mkdir(exist_ok=True)
-    for stale in OUT.glob("*.png"):
-        stale.unlink()
+    preview = "--preview" in sys.argv
+    if not preview:
+        OUT.mkdir(parents=True, exist_ok=True)
 
     root = tk.Tk()
     root.withdraw()
@@ -95,21 +97,39 @@ def main() -> int:
             "bottom": rect["top"] + y2,
         }
 
-    # 脚本：扫描 → 认出输入框 → 下一步 → 认出搜索框 → 点一下 → 完成。
-    # 每一步之间留够时间，让 60ms 的采样能抓到收拢和落定的中间帧。
-    script: list[tuple[float, callable]] = [
-        (0.10, lambda: overlay.scan(local(0, 300, WIDTH, HEIGHT), "扫描输入框")),
-        (1.70, lambda: overlay.box(local(250, 520, 960, 610), "composer", "输入框 · 识别 · 710×90")),
-        (2.10, lambda: overlay.progress(1, 5, "定位输入框", "accent", detail="已锁定 · 识别")),
-        (2.60, lambda: overlay.box(local(120, 8, 160, 28), "search", "搜索框")),
-        (2.95, lambda: overlay.progress(2, 5, "切换对话", "accent", detail="搜索「Clarify Say」")),
-        (3.40, lambda: overlay.box(local(900, 560, 936, 596), "send", "发送按钮")),
-        (3.60, lambda: overlay.pulse((918, 578))),
-        (3.95, lambda: overlay.progress(3, 5, "发送", "accent", detail="点击发送按钮")),
-        (4.60, lambda: overlay.progress(5, 5, "已发送", "success", detail="用时 4.3 秒")),
-        (5.40, lambda: overlay.progress(3, 5, "已停止", "danger", detail="输入框里没有内容")),
-        (6.30, lambda: overlay.hide()),
+    canvas = background.winfo_children()[0]
+
+    def draft(text):
+        canvas.itemconfigure("draft", text=text, fill="#C8C8D2" if text == "继续" else "#858595")
+
+    script = [
+        (0.10, lambda: overlay.progress(1, 7, "检查目标窗口", detail="演示模式 · 不会真实发送")),
+        (1.10, lambda: overlay.progress(2, 7, "核对当前对话", detail="项目进度 · 演示")),
+        (1.12, lambda: overlay.scan(local(210, 34, 920, 95), "识别当前对话")),
+        (1.95, lambda: overlay.box(local(250, 44, 448, 85), "title", "当前对话已匹配")),
+        (2.00, lambda: overlay.progress(2, 7, "已在目标对话，跳过搜索", "success")),
+        (3.15, overlay.clear_boxes),
+        (3.18, lambda: overlay.progress(3, 7, "定位输入框", detail="扫描窗口")),
+        (3.20, lambda: overlay.scan(local(210, 320, WIDTH, HEIGHT), "扫描输入框")),
+        (4.05, lambda: overlay.box(local(250, 520, 960, 610), "composer", "输入框 · 识别")),
+        (4.10, lambda: overlay.progress(3, 7, "检查输入框", detail="检查草稿和生成状态")),
+        (5.20, lambda: overlay.progress(4, 7, "粘贴提示词", detail="2 字")),
+        (5.40, lambda: draft("继续")),
+        (6.20, lambda: overlay.progress(5, 7, "校验粘贴", detail="比对输入框画面")),
+        (7.25, lambda: overlay.progress(6, 7, "发送", detail="模拟点击发送按钮")),
+        (7.28, lambda: overlay.box(local(900, 560, 936, 596), "send", "发送按钮")),
+        (8.00, lambda: overlay.pulse((rect["left"] + 918, rect["top"] + 578))),
+        (8.15, lambda: draft("Ask anything")),
+        (8.20, lambda: overlay.progress(7, 7, "校验发送", detail="等待输入框清空")),
+        (9.40, lambda: overlay.progress(7, 7, "演示完成", "success", detail="未操作真实对话")),
+        (10.90, overlay.hide),
     ]
+    if preview:
+        for delay, action in script:
+            root.after(round(delay * 1000), action)
+        root.after(11000, root.destroy)
+        root.mainloop()
+        return 0
 
     frames: list[str] = []
     started = time.monotonic()

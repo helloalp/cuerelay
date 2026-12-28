@@ -97,6 +97,28 @@ def _dist(a: Color, b: Color) -> int:
     return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
 
 
+def trailing_chevron(bitmap: Bitmap, line: Rect) -> bool:
+    """验证 OCR 尾部的 v 为扁平、向下收拢的菜单箭头，保留真实标题中的字母。"""
+    h = line.height
+    if h < 8 or line.right > bitmap.width or line.bottom > bitmap.height or line.top < 0:
+        return False
+    x0 = max(line.left, line.right - h)
+    if line.right - x0 < 6:
+        return False
+    rows = []
+    for y in range(line.top, line.bottom):
+        bg = bitmap.lum(x0, y)
+        ink = [x for x in range(x0+1, line.right) if abs(bitmap.lum(x,y)-bg) >= 72]
+        if ink:
+            rows.append((y, ink[-1]-ink[0]+1, ink[0]+ink[-1]))
+    if len(rows) < 3:
+        return False
+    height = rows[-1][0] - rows[0][0] + 1
+    width = max(row[1] for row in rows)
+    return (height <= .46*h and width >= 1.35*height and rows[0][1] >= width*.7
+            and rows[-1][1] <= width*.55 and abs(rows[-1][2]-rows[0][2]) <= 4)
+
+
 def ink_ratio(bitmap: Bitmap, rect: "Rect", step: int = 3) -> float:
     """一块区域里"不是背景色"的像素占多少。
 
@@ -109,7 +131,7 @@ def ink_ratio(bitmap: Bitmap, rect: "Rect", step: int = 3) -> float:
     right = min(bitmap.width, int(rect.right))
     top = max(0, int(rect.top))
     bottom = min(bitmap.height, int(rect.bottom))
-    if right - left < 4 or bottom - top < 4:
+    if right <= left or bottom - top < 4:
         return 0.0
     step = max(1, int(step))
     points: list[Color] = []
@@ -412,7 +434,85 @@ def detect_panel_around(
     return Rect(left, top, right + 1, bottom + 1)
 
 
+def _ridge(value: int, before: int, after: int) -> bool:
+    """细边框两侧可以是同一底色。兼容浅色阴影和深色描边。"""
+    return (value <= min(before, after) - 5 or value >= max(before, after) + 5)
+
+
+def outlined_composer(bitmap: Bitmap, bounds: tuple[int, int]) -> tuple[Optional[Rect], bool]:
+    """从底部连续横线反推两侧边，再向上追踪顶边。残缺框只用于诊断。"""
+    lo, hi = bounds
+    h = bitmap.height
+    span = hi - lo
+    lum = bitmap.lum
+    if span < 220 or h < 240:
+        return None, False
+    stride = max(4, span // 160)
+    minimum = max(144, min(int(span * .25), 540))
+    for bottom in range(h - 4, max(72, h - min(200, h // 4)), -1):
+        start = None
+        for x in range(lo + 2, hi + stride, stride):
+            if x < hi and _ridge(lum(x, bottom), lum(x, bottom-3), lum(x, bottom+3)):
+                if start is None:
+                    start = x
+                continue
+            if start is None:
+                continue
+            a, b = start, x - stride
+            start = None
+            if b - a < minimum or abs((a+b) - (lo+hi)) > span * .48:
+                continue
+            # 圆角处横线比两侧窄，沿两端向外搜索同一高度上的竖线。
+            def vertical(col, y):
+                return _ridge(lum(col, y), lum(col-3, y), lum(col+3, y))
+
+            def side(end, sign):
+                best, hits = None, 0
+                for offset in range(-stride, 82):
+                    col = end + sign * offset
+                    if not lo + 3 <= col < hi - 3:
+                        continue
+                    count = sum(vertical(col, bottom-d) for d in range(18, 64, 4))
+                    if count > hits:
+                        best, hits = col, count
+                return best if hits >= 6 else None
+
+            left, right = side(a, -1), side(b, 1)
+            if left is None or right is None or right-left < 180:
+                continue
+            # 搜索同色面板的上缘，越过草稿文字，不能越过遮挡或卡片断层。
+            probes = _spread_between(a+6, b-6, 17, bitmap.width)
+            last = bottom - 32
+            for y in range(bottom - 32, max(3, int(h*.24)), -1):
+                if vertical(left, y) and vertical(right, y):
+                    last = y
+                if last - y > 75:
+                    break
+                if bottom-y >= 54 and sum(
+                    _ridge(lum(col,y), lum(col,y-3), lum(col,y+3)) for col in probes
+                ) >= 13:
+                    # 横跨面板两侧的线属于前景窗口或分隔条。
+                    if any(_ridge(lum(col,y), lum(col,y-3), lum(col,y+3))
+                           for col in (left-16, right+16) if lo <= col < hi):
+                        continue
+                    return Rect(left, y, right+1, bottom+1), True
+            if bottom - last >= 56:
+                lower = Rect(left, last, right+1, bottom+1)
+                slot = detect_send_slot(bitmap, lower)
+                if slot and send_slot_kind(bitmap, slot) != SEND_SLOT_UNKNOWN:
+                    return lower, False
+    return None, False
+
+
 def detect_composer(bitmap: Bitmap) -> Optional[Rect]:
+    bounds = detect_chat_bounds(bitmap)
+    box, complete = outlined_composer(bitmap, bounds)
+    if box is not None:
+        return box if complete else None
+    return _filled_composer(bitmap, bounds)
+
+
+def _filled_composer(bitmap: Bitmap, bounds: tuple[int, int]) -> Optional[Rect]:
     """识别对话输入框。返回客户区坐标系下的矩形。"""
 
     width, height = bitmap.width, bitmap.height
@@ -421,7 +521,7 @@ def detect_composer(bitmap: Bitmap) -> Optional[Rect]:
 
     # 采样列必须落在消息区内部：右侧一旦展开代码面板，输入框就不再居中，
     # 按整窗宽度取样会有一半落在面板上，边缘检测自然失败。
-    chat_left, chat_right = detect_chat_bounds(bitmap)
+    chat_left, chat_right = bounds
     span = max(80, chat_right - chat_left)
     xs = _spread_between(
         chat_left + int(span * 0.16),
@@ -699,7 +799,7 @@ def _slot_rows_are_mic(
 def detect_panels(bitmap: Bitmap) -> list[int]:
     """窗口里所有稳定的竖直分隔线（升序）。
 
-    侧边栏、消息区、右侧代码面板之间各有一条 1px 的亮线，几乎每个纵向位置
+    侧边栏、消息区、右侧代码面板之间各有一条 1px 的明暗分隔线，几乎每个纵向位置
     都存在，所以按"出现次数接近峰值的那几列"来判定。滚动条、输入框边这些
     只在一小段高度上出现的线，出现次数远低于峰值，会被过滤掉。
     """
@@ -709,6 +809,7 @@ def detect_panels(bitmap: Bitmap) -> list[int]:
         return []
     step_y = max(2, height // 48)
     counts: dict[int, int] = {}
+    extremes = set()
     for y in range(4, height - 4, step_y):
         # 整行都要取：下面要比 row[x + 2]，只取到 width - 2 的话
         # 右边界的 x 会越界。全黑画面时 and 短路掩盖了这个错误，
@@ -718,15 +819,18 @@ def detect_panels(bitmap: Bitmap) -> list[int]:
             here = row[x]
             # 分隔线可能是 1px 也可能是 2px（不同缩放比例下不一样），
             # 所以比的是"线的左侧"和"线的右侧"，而不是紧挨着的两列。
-            if here - row[x - 1] >= 6 and here - row[x + 2] >= 6:
+            before, after = here - row[x - 1], here - row[x + 2]
+            if (before >= 6 and after >= 6) or (before <= -6 and after <= -6):
                 counts[x] = counts.get(x, 0) + 1
+                if y < height*.24 or y > height*.94:
+                    extremes.add(x)
 
     if not counts:
         return []
     peak = max(counts.values())
     if peak < max(3, (height // step_y) // 4):
         return []
-    strong = sorted(x for x, hits in counts.items() if hits >= peak * 0.9)
+    strong = sorted(x for x, hits in counts.items() if x in extremes and hits >= max(peak * 0.55, (height // step_y) * 0.42))
     # 相邻两列常常是同一条线的抗锯齿残留，合并成一个
     merged: list[int] = []
     for x in strong:
@@ -743,7 +847,7 @@ def detect_chat_bounds(bitmap: Bitmap) -> tuple[int, int]:
     dividers = detect_panels(bitmap)
     left = 0
     for x in dividers:
-        if x >= width * 0.09:
+        if width * 0.09 <= x <= width * 0.49:
             left = x
             break
     right = width

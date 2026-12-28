@@ -73,14 +73,15 @@ class Scheduler:
 
     # -- 触发 ----------------------------------------------------------
 
-    def trigger(self, task_id: str, reason: str = "manual", attempt: int = 0) -> bool:
+    def trigger(self, task_id: str, reason: str = "manual", attempt: int = 0,
+                expected: Optional[dict[str, Any]] = None) -> bool:
         with self._running_lock:
             if task_id in self._running:
                 return False
             self._running.add(task_id)
         threading.Thread(
             target=self._execute,
-            args=(task_id, reason, attempt),
+            args=(task_id, reason, attempt, expected),
             name=f"cuerelay-run-{task_id}",
             daemon=True,
         ).start()
@@ -109,7 +110,8 @@ class Scheduler:
         try:
             gate = threading.Event()
             self.emit("prepare", gate)
-            gate.wait(0.8)
+            if not gate.wait(3.0):
+                raise RuntimeError("CueRelay 主窗口未及时隐藏，已取消本次操作。")
             result = work()
             if isinstance(result, str) and result:
                 self.emit("log", ("success", result))
@@ -214,7 +216,8 @@ class Scheduler:
             updates["next_run"] = iso_datetime(run_time + _dt.timedelta(minutes=minutes))
         self.store.update_task(str(task.get("id")), **updates)
 
-    def _execute(self, task_id: str, reason: str, attempt: int = 0) -> None:
+    def _execute(self, task_id: str, reason: str, attempt: int = 0,
+                 expected: Optional[dict[str, Any]] = None) -> None:
         started = time.monotonic()
         if not self._window_lock.acquire(timeout=180):
             with self._running_lock:
@@ -226,7 +229,10 @@ class Scheduler:
         runner: Optional[Runner] = None
         try:
             task = self.store.get(task_id)
-            if not task:
+            if not task or self._stop.is_set():
+                return
+            if reason == "retry" and (self._paused or task != expected):
+                self.emit("log", ("info", "调度已暂停或任务已变化，取消上次失败产生的重试。"))
                 return
 
             run_time = now_local()
@@ -238,7 +244,8 @@ class Scheduler:
 
             gate = threading.Event()
             self.emit("prepare", gate)
-            gate.wait(0.8)
+            if not gate.wait(3.0):
+                raise RuntimeError("CueRelay 主窗口未及时隐藏，已取消本次操作。")
 
             settings = self.store.settings()
             runner = Runner(
@@ -270,7 +277,8 @@ class Scheduler:
         finally:
             if gate is not None and not gate.is_set():
                 gate.set()
-            self.emit("restore", None)
+            if gate is not None:
+                self.emit("restore", None)
             with self._running_lock:
                 self._running.discard(task_id)
             self._window_lock.release()
@@ -294,6 +302,9 @@ class Scheduler:
             limit = 0
         if limit <= 0 or attempt >= limit:
             return
+        if runner is not None and runner.pasted and not runner.sent:
+            self.emit("log", ("warning", "已尝试粘贴，草稿可能仍在输入框，停止自动重试以免追加。"))
+            return
         if runner is not None and runner.sent:
             self.emit("log", ("warning", "内容已经提交过，不做自动重试，避免重复发送。"))
             return
@@ -308,7 +319,14 @@ class Scheduler:
             "log",
             ("warning", f"{delay} 秒后自动重试（第 {attempt + 1}/{limit} 次）：{message}"),
         )
-        timer = threading.Timer(delay, lambda: self.trigger(task_id, "retry", attempt + 1))
+        # 单次任务在首次调度时已经自动禁用，因此比较失败收尾后的完整快照。
+        expected = self.store.get(task_id)
+        if expected is None:
+            return
+        def retry():
+            if not self._stop.is_set():
+                self.trigger(task_id, "retry", attempt + 1, expected)
+        timer = threading.Timer(delay, retry)
         timer.daemon = True
         timer.start()
 

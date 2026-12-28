@@ -13,32 +13,46 @@ from typing import Callable, Optional, Sequence
 
 from .theme import Theme
 
-# 所有存活的滚动区域。滚轮事件由 dispatch_wheel 统一分发。
-_AREAS: list["ScrollArea"] = []
+
+def _scroll_parent(widget, delta):
+    while widget is not None:
+        if isinstance(widget, ScrollArea) and widget.scroll_by(delta):
+            return "break"
+        widget = getattr(widget, "master", None)
+    return None
 
 
 def dispatch_wheel(event):
-    """按指针位置把滚轮事件交给对应区域；文本控件自己处理滚轮。"""
-
-    widget = getattr(event, "widget", None)
-    if isinstance(widget, (tk.Text, tk.Entry, tk.Spinbox, ttk.Combobox, ttk.Treeview)):
-        return None
+    """按指针实际命中的控件向上找容器，叠放在背后的页面不参与。"""
     try:
-        x_root = int(event.x_root)
-        y_root = int(event.y_root)
-        delta = int(event.delta)
-    except (AttributeError, TypeError, ValueError):
+        target = event.widget.winfo_containing(event.x_root, event.y_root)
+        if isinstance(target, (tk.Text, tk.Spinbox, ttk.Combobox, ttk.Treeview)):
+            return None
+        return _scroll_parent(target, event.delta)
+    except (AttributeError, KeyError, tk.TclError):
         return None
-    # 倒着找：后创建的区域盖在先创建的上面（命令面板就是后创建的）。
-    # 正着找会把滚轮交给被面板挡住的那个列表。
-    for area in reversed(list(_AREAS)):
-        try:
-            if area.contains(x_root, y_root):
-                area.scroll_by(delta)
-                return "break"
-        except tk.TclError:
-            continue
-    return None
+
+
+def add_text_scrollbar(text: tk.Text) -> ttk.Scrollbar:
+    """文本先滚动自身，到头后交给外层表单。"""
+    bar = ttk.Scrollbar(text.master, orient="vertical", command=text.yview,
+                        style="Cue.Vertical.TScrollbar")
+    bar.pack(side="right", fill="y")
+    text.configure(yscrollcommand=bar.set)
+
+    def wheel(event):
+        first, last = text.yview()
+        if (event.delta > 0 and first <= 0) or (event.delta < 0 and last >= 1):
+            return _scroll_parent(text.master, event.delta)
+        return None
+
+    text.bind("<MouseWheel>", wheel, add="+")
+    def wheel_on_bar(event):
+        text.event_generate("<MouseWheel>", delta=event.delta)
+        return "break"
+
+    bar.bind("<MouseWheel>", wheel_on_bar)
+    return bar
 
 
 def blend(color_a: str, color_b: str, ratio: float) -> str:
@@ -359,7 +373,6 @@ class ScrollArea(tk.Frame):
         background = theme.c(bg_key)
         super().__init__(parent, bg=background)
         self.canvas = tk.Canvas(self, bg=background, highlightthickness=0, bd=0)
-        self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar = ttk.Scrollbar(
             self,
             orient="vertical",
@@ -367,22 +380,13 @@ class ScrollArea(tk.Frame):
             style="Cue.Vertical.TScrollbar",
         )
         self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
 
         self.body = tk.Frame(self.canvas, bg=background)
         self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._on_body_configure)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
-        _AREAS.append(self)
-        self.bind("<Destroy>", self._on_destroy)
-
-    def _on_destroy(self, event) -> None:
-        if event.widget is not self:
-            return
-        try:
-            _AREAS.remove(self)
-        except ValueError:
-            pass
 
     def _on_body_configure(self, _event=None) -> None:
         try:
@@ -396,19 +400,15 @@ class ScrollArea(tk.Frame):
         except tk.TclError:
             pass
 
-    def contains(self, x_root: int, y_root: int) -> bool:
-        left = self.winfo_rootx()
-        top = self.winfo_rooty()
-        return left <= x_root < left + self.winfo_width() and top <= y_root < top + self.winfo_height()
-
-    def scroll_by(self, delta: int) -> None:
-        steps = int(delta / 120)
-        if steps == 0:
-            steps = 1 if delta > 0 else -1
-        try:
-            self.canvas.yview_scroll(-steps, "units")
-        except tk.TclError:
-            pass
+    def scroll_by(self, delta: int) -> bool:
+        if not delta or not self.winfo_viewable():
+            return False
+        first, last = self.canvas.yview()
+        if (delta > 0 and first <= 0) or (delta < 0 and last >= 1):
+            return False
+        steps = max(1, abs(int(delta / 120)))
+        self.canvas.yview_scroll(-steps if delta > 0 else steps, "units")
+        return True
 
     def scroll_to_top(self) -> None:
         try:
@@ -443,14 +443,21 @@ def _field_head(parent: tk.Misc, theme: Theme, bg_key: str, label: str, hint: st
             anchor="w",
         ).pack(side="left")
     if hint:
-        tk.Label(
+        details = tk.Label(
             head,
             text=hint,
             bg=theme.c(bg_key),
             fg=theme.c("text_3"),
             font=theme.font("tiny"),
-            anchor="e",
-        ).pack(side="right")
+            anchor="e", justify="right",
+        )
+        details.pack(side="right", fill="x", expand=True, padx=(theme.px(6), 0))
+
+        def fit_hint(event):
+            target = max(32, event.width-6)
+            if event.width > 10 and int(details.cget("wraplength")) != target:
+                details.configure(wraplength=target)
+        details.bind("<Configure>", fit_hint, add="+")
 
 
 class Field(tk.Frame):
@@ -583,6 +590,7 @@ class TextArea(tk.Frame):
             padx=0,
             pady=0,
         )
+        self.scrollbar = add_text_scrollbar(self.text)
         self.text.pack(fill="both", expand=True)
         self.text.bind("<FocusIn>", lambda _e: self.box.configure(highlightbackground=theme.c("accent")))
         self.text.bind("<FocusOut>", lambda _e: self.box.configure(highlightbackground=theme.c("border")))
@@ -594,6 +602,9 @@ class TextArea(tk.Frame):
         self.text.delete("1.0", "end")
         if value:
             self.text.insert("1.0", value)
+        self.text.edit_reset()
+        self.text.mark_set("insert", "1.0")
+        self.text.yview_moveto(0)
 
 
 # ---------------------------------------------------------------------------

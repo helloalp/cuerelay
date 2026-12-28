@@ -51,7 +51,8 @@ def _run_gui() -> int:
         try:
             from tkinter import messagebox
 
-            messagebox.showinfo(config.APP_NAME, "CueRelay 已经在运行。")
+            messagebox.showinfo(config.APP_NAME, f"已有 CueRelay 实例，本次没有加载磁盘版本 {config.APP_VERSION}。"
+                                "\n如需更新，请先保存编辑内容，在托盘菜单选择「退出 CueRelay」，再重新启动。")
         except Exception:
             pass
         return 0
@@ -59,7 +60,7 @@ def _run_gui() -> int:
     store = TaskStore(config.DATA_PATH)
     root = tk.Tk()
     app = App(root, store, mutex_handle=mutex)
-    app.log("info", f"{config.APP_NAME} 已启动。")
+    app.log("info", f"{config.APP_NAME} {config.APP_VERSION} 已启动。")
     root.mainloop()
     return 0
 

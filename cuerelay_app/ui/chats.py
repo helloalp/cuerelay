@@ -567,7 +567,6 @@ class DetailPane(tk.Frame):
         self._tags_mapped: set[str] = set()
 
         self.scroll = ScrollArea(self, theme, "surface")
-        self.scroll.pack(fill="both", expand=True)
         self.body = self.scroll.body
 
         self.actions = tk.Frame(self, bg=theme.c("surface"))
@@ -575,7 +574,8 @@ class DetailPane(tk.Frame):
         # 动作条和正文之间那条线：正文是能滚的，滚到一半被裁断时，
         # 没有这条线看起来就像按钮压在了字上。
         self.divider = tk.Frame(self, bg=theme.c("border"), height=1)
-        self.divider.pack(fill="x", side="bottom")
+        self.divider.pack(fill="x", side="bottom", pady=(0, theme.px(8)))
+        self.scroll.pack(fill="both", expand=True)
 
         self._content = tk.Frame(self.body, bg=theme.c("surface"))
         self._empty = tk.Frame(self.body, bg=theme.c("surface"))
@@ -583,7 +583,7 @@ class DetailPane(tk.Frame):
         self._build_content()
         self._build_empty()
         self._build_actions()
-        self.body.bind("<Configure>", self._on_body_configure)
+        self.body.bind("<Configure>", self._on_body_configure, add="+")
         self.show_empty()
 
     # -- 一次性搭建 ----------------------------------------------------
@@ -613,7 +613,8 @@ class DetailPane(tk.Frame):
             fg=theme.c("text_3"),
             font=theme.font("small"),
         )
-        self._updated.pack(side="right")
+        self._updated.pack(side="top", fill="x", anchor="w", pady=(0, theme.px(5)))
+        self._updated.configure(anchor="w")
         for key, accent in (("project", True), ("kind", False), ("archived", False), ("pinned", False)):
             self._tags[key] = tk.Label(
                 chips,
@@ -639,7 +640,8 @@ class DetailPane(tk.Frame):
         self._stats: dict[str, tk.Label] = {}
         for index, (key, label) in enumerate((("turns", "轮次"), ("tokens", "令牌"), ("model", "模型"))):
             cell = tk.Frame(stats, bg=theme.c("surface_2"), padx=theme.px(12), pady=theme.px(8))
-            cell.pack(side="left", fill="x", expand=True, padx=(0 if index == 0 else theme.px(8), 0))
+            stats.grid_columnconfigure(index, weight=(2, 3, 5)[index], uniform="stats")
+            cell.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else theme.px(8), 0))
             value = tk.Label(
                 cell,
                 text="—",
@@ -658,6 +660,8 @@ class DetailPane(tk.Frame):
                 anchor="w",
             ).pack(fill="x")
             self._stats[key] = value
+            value.configure(justify="left", wraplength=theme.px(110))
+            value.bind("<Configure>", self._fit_label, add="+")
 
         for key, label in (
             ("cwd", "目录"),
@@ -687,6 +691,8 @@ class DetailPane(tk.Frame):
             )
             value.pack(side="left", fill="x", expand=True)
             self._fields[key] = (row, value)
+            value.configure(wraplength=theme.px(300))
+            value.bind("<Configure>", self._fit_label, add="+")
 
         self._excerpt_head = tk.Label(
             content,
@@ -743,6 +749,7 @@ class DetailPane(tk.Frame):
             cursor="hand2",
         )
         self._open_button.pack(side="right")
+        self.actions.bind("<Configure>", self._fit_actions, add="+")
         self._open_button.bind("<Button-1>", lambda _e: self._open_current())
 
         self._feedback = tk.Label(
@@ -752,7 +759,7 @@ class DetailPane(tk.Frame):
             fg=theme.c("success"),
             font=theme.font("small"),
         )
-        self._feedback.pack(side="left")
+        # 复制反馈直接在按钮上显示，避免挤走右侧动作。
 
         self._copy_buttons: dict[str, tk.Label] = {}
         for key, text in (("title", "复制标题"), ("id", "复制 ID"), ("cwd", "复制目录")):
@@ -830,7 +837,7 @@ class DetailPane(tk.Frame):
 
             excerpt = record.full_title or record.subtitle
             if excerpt and excerpt.strip() and excerpt.strip() != record.title.strip():
-                self._excerpt_body.configure(text=clip(excerpt, 900))
+                self._excerpt_body.configure(text=excerpt)
                 if not self._excerpt_head.winfo_ismapped():
                     self._excerpt_head.pack(fill="x", padx=theme.px(20), pady=(theme.px(10), theme.px(6)))
                     self._excerpt_body.pack(fill="x", padx=theme.px(20), pady=(0, theme.px(16)))
@@ -841,6 +848,7 @@ class DetailPane(tk.Frame):
             # 不再在这里 update_idletasks：折行宽度由 body 的 <Configure> 驱动，
             # 内容变了宽度没变，本来就不用重排。强制同步排版一次要 80 毫秒，
             # 而这段时间里窗口是画不出来的——那才是"点一下卡一下"的体感来源。
+            self._rewrap(self.body.winfo_width())
             self.scroll.scroll_to_top()
         except tk.TclError:
             return
@@ -855,7 +863,7 @@ class DetailPane(tk.Frame):
         if not value:
             row.pack_forget()
             return
-        label.configure(text=clip(value, 110))
+        label.configure(text=value)
         if row.winfo_ismapped():
             return
         # 重新插回原位，而不是直接 pack 到末尾：来源和父对话不是每行都有，
@@ -877,6 +885,15 @@ class DetailPane(tk.Frame):
             pass
 
     # -- 动作 ----------------------------------------------------------
+
+    def _fit_actions(self, event):
+        narrow = event.width < self.theme.px(432)
+        if getattr(self, "_compact", None) == narrow:
+            return
+        self._compact = narrow
+        self._open_button.pack_configure(side="top" if narrow else "right", fill="x" if narrow else "none")
+        for button in self._copy_buttons.values():
+            button.pack_configure(expand=narrow)
 
     def _open_current(self) -> None:
         if self._record is not None:
@@ -941,6 +958,12 @@ class DetailPane(tk.Frame):
 
     # -- 折行 ----------------------------------------------------------
 
+    @staticmethod
+    def _fit_label(event):
+        width = max(20, event.width - 6)
+        if event.width > 8 and int(event.widget.cget("wraplength")) != width:
+            event.widget.configure(wraplength=width)
+
     def _on_body_configure(self, event) -> None:
         """窗口变窄时重新折行。
 
@@ -951,7 +974,13 @@ class DetailPane(tk.Frame):
         self._rewrap(int(event.width))
 
     def _rewrap(self, width: int) -> None:
-        target = max(self.theme.px(240), int(width) - self.theme.px(56))
+        if width <= 1:
+            return
+        target = max(40, int(width) - self.theme.px(48))
+        project = self._tags["project"]
+        reserve = sum(self._tags[key].winfo_reqwidth() + self.theme.px(6)
+                      for key in self._tags_mapped if key != "project")
+        project.configure(wraplength=max(40, target-reserve-self.theme.px(28)), justify="left")
         for widget in (self._title, self._excerpt_body):
             try:
                 current = int(widget.cget("wraplength"))
@@ -1032,10 +1061,10 @@ class ChatBrowser(tk.Frame):
         toolbar.pack(fill="x", pady=(0, theme.px(10)))
 
         self.search = SearchBox(toolbar, theme, self._search_var, self._on_query_changed)
-        self.search.pack(side="left", fill="x", expand=True)
+        # 先为右侧筛选器预留空间，搜索框占剩余宽度。
 
         self.chips = ChipBar(toolbar, theme, SCOPES, self._scope, self._on_scope)
-        self.chips.pack(side="left", padx=(theme.px(10), theme.px(10)))
+
 
         Switch(
             toolbar,
@@ -1044,13 +1073,20 @@ class ChatBrowser(tk.Frame):
             self.subagent_var,
             command=self._on_subagents,
             bg_key="bg",
-        ).pack(side="left")
+        ).pack(side="right")
+        self.chips.pack(side="right", padx=theme.px(10))
+        self.search.pack(side="left", fill="x", expand=True)
 
         panes = tk.Frame(self, bg=theme.c("bg"))
         panes.pack(fill="both", expand=True)
 
         left_outer, left_inner = card(panes, theme, "surface")
         left_outer.configure(width=theme.px(376))
+        def fit_split(event):
+            width = max(theme.px(220), min(theme.px(376), int(event.width * .37)))
+            if int(left_outer.cget("width")) != width:
+                left_outer.configure(width=width)
+        panes.bind("<Configure>", fit_split, add="+")
         left_outer.pack(side="left", fill="y")
         left_outer.pack_propagate(False)
 
@@ -1445,7 +1481,8 @@ class ChatBrowser(tk.Frame):
             justify="left",
             wraplength=theme.px(238),
         )
-        title.grid(row=0, column=0, sticky="w")
+        title.grid(row=0, column=0, sticky="ew")
+        title.bind("<Configure>", DetailPane._fit_label, add="+")
 
         when = tk.Label(
             inner,

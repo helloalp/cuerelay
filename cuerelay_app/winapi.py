@@ -11,6 +11,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -200,6 +201,8 @@ if IS_WINDOWS:  # pragma: no branch - 只在 Windows 上真正执行
     gdi32.DeleteDC.restype = wintypes.BOOL
     gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
     gdi32.GetDeviceCaps.restype = ctypes.c_int
+    gdi32.GetPixel.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.GetPixel.restype = wintypes.DWORD
 
     # --- kernel32 ---------------------------------------------------------
     kernel32.OpenProcess.argtypes = [DWORD, wintypes.BOOL, DWORD]
@@ -231,6 +234,18 @@ if IS_WINDOWS:  # pragma: no branch - 只在 Windows 上真正执行
 
     user32.PostMessageW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
     user32.PostMessageW.restype = wintypes.BOOL
+    # 探活用的同步投递。返回值是 LRESULT（64 位下指针宽度），0 表示超时或
+    # 目标已挂起——所以 restype 不能声明成 BOOL，会被截断。
+    user32.SendMessageTimeoutW.argtypes = [
+        HWND,
+        wintypes.UINT,
+        WPARAM,
+        LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 
     class PROCESSENTRY32W(ctypes.Structure):
         _fields_ = [
@@ -262,6 +277,11 @@ SW_MAXIMIZE = 3
 GA_ROOT = 2
 TH32CS_SNAPPROCESS = 0x00000002
 WM_CLOSE = 0x0010
+# 探活用的空消息。目标线程只要还在取消息，就会立刻把它消化掉。
+WM_NULL = 0x0000
+SMTO_BLOCK = 0x0001
+SMTO_ABORTIFHUNG = 0x0002
+CLR_INVALID = 0xFFFFFFFF
 PROCESS_TERMINATE = 0x0001
 VK_CONTROL = 0x11
 VK_SHIFT = 0x10
@@ -568,7 +588,8 @@ def windows_for_process(
             # 「在后台」，恢复逻辑也会走 ShowWindow 而不是直接切前台。
             if not include_hidden and (not visible or cloaked):
                 return True
-            if not get_window_title(hwnd):
+            # Electron 主窗口加载或切页时标题可为空，只接纳已匹配进程的主窗口类。
+            if not get_window_title(hwnd) and window_class(hwnd) != "Chrome_WidgetWin_1":
                 return True
             minimized = bool(user32.IsIconic(HWND(hwnd)))
             rect = get_window_rect(hwnd)
@@ -581,6 +602,8 @@ def windows_for_process(
             info = window_info(hwnd)
             info["rect"] = rect
             info["visible"] = bool(visible and not cloaked and not minimized)
+            info["pid"] = int(pid.value)
+            info["hidden"] = not visible
             info["cloaked"] = bool(cloaked)
             info["minimized"] = minimized
             found.append(info)
@@ -702,7 +725,7 @@ def normal_rect(hwnd: int) -> Optional[dict[str, int]]:
         return None
 
 
-def exposed_ratio(hwnd: int, samples: int = 9) -> float:
+def exposed_ratio(hwnd: int, samples: int = 9, *, ignore_pid: int = 0) -> float:
     """窗口有多少比例"真的露在屏幕上"。
 
     只看前台是不够的：有些窗口（无边框浮层、读屏工具、录屏叠加层）不接收
@@ -739,7 +762,8 @@ def exposed_ratio(hwnd: int, samples: int = 9) -> float:
             x = left + (right - left) * column // max(1, side - 1)
             y = top + (bottom - top) * row // max(1, side - 1)
             total += 1
-            if point_to_root_window(x, y) == target:
+            owner = point_to_root_window(x, y)
+            if owner == target or (ignore_pid and owner and window_pid(owner) == ignore_pid):
                 hits += 1
     return hits / total if total else 0.0
 
@@ -776,6 +800,117 @@ def is_foreground_usable(hwnd: int) -> bool:
     """窗口此刻是否真的在屏幕上、能截到内容。"""
 
     return is_window(hwnd) and is_window_visible(hwnd) and not is_cloaked(hwnd)
+
+
+def is_responding(hwnd: int, timeout_ms: int = 200) -> bool:
+    """窗口的消息循环还在不在转。
+
+    这个判据是"卡死"和"慢"的分界线。SetForegroundWindow 会把 WM_ACTIVATE
+    同步投递给目标窗口，目标线程不处理，调用方就一直等下去——显卡驱动超时
+    重置时 Chromium 正好是这个状态，于是切前台的线程跟着一起挂死。
+
+    WM_NULL + SMTO_ABORTIFHUNG：目标不处理消息就立刻返回失败，不会真等满
+    timeout_ms。句柄已经失效时也返回 False。
+    """
+
+    if not IS_WINDOWS or not hwnd or not is_window(hwnd):
+        return False
+    try:
+        result = ctypes.c_size_t(0)
+        ok = user32.SendMessageTimeoutW(
+            HWND(int(hwnd)),
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            max(10, int(timeout_ms)),
+            ctypes.byref(result),
+        )
+        return bool(ok)
+    except Exception:
+        return False
+
+
+def has_content(hwnd: int, samples: int = 5) -> bool:
+    """客户区里是不是真有像素，而不是一整片纯黑或纯白。
+
+    只用来区分"画出来了"和"还没画"，不判断画得对不对：在客户区取一圈采样
+    点，如果它们全是同一个颜色、且这个颜色接近纯黑或纯白，就当它还没画。
+    正常的界面——哪怕是深色主题——总有文字、边框、图标，采样点很难全撞在
+    一个颜色上。
+
+    读的是屏幕而不是窗口自己的 DC：DWM 合成的窗口用 GetDC(hwnd) 读到的是
+    重定向表面，窗口没重绘过时那里是上一次的残留，看不出"现在是黑的"。
+    """
+
+    if not IS_WINDOWS or not hwnd:
+        return False
+    rect = get_client_rect(hwnd)
+    if not rect or rect["width"] < 8 or rect["height"] < 8:
+        return False
+    side = max(2, min(6, int(samples)))
+    points: list[tuple[int, int]] = []
+    for row in range(side):
+        for column in range(side):
+            x = int(rect["left"]) + rect["width"] * (column + 1) // (side + 1)
+            y = int(rect["top"]) + rect["height"] * (row + 1) // (side + 1)
+            points.append((x, y))
+    screen = user32.GetDC(None)
+    if not screen:
+        # 拿不到 DC 是环境问题，不是窗口的问题。宁可放过，不要凭空拦下来。
+        return True
+    colors: set[int] = set()
+    try:
+        for x, y in points:
+            value = int(gdi32.GetPixel(screen, x, y))
+            if value == CLR_INVALID:
+                continue
+            colors.add(value & 0x00FFFFFF)
+    finally:
+        user32.ReleaseDC(None, screen)
+    if len(colors) != 1:
+        # 多个颜色说明确实画了东西；一个都没读到就当作正常。
+        return True
+    color = next(iter(colors))
+    red = color & 0xFF
+    green = (color >> 8) & 0xFF
+    blue = (color >> 16) & 0xFF
+    total = red + green + blue
+    return not (total < 24 or total > 720)
+
+
+def window_health(hwnd: int, timeout_ms: int = 200, samples: int = 5) -> tuple[bool, str]:
+    """窗口此刻能不能用，不能就说出是哪一种不能。
+
+    `ensure_visible()` 只知道"窗口存在且在前台"，这四种失败它一个都看不出来：
+
+    - 消息循环不转      进程假死、显卡驱动重置
+    - 被 DWM 遮蔽       收进托盘、在别的虚拟桌面
+    - 被别的窗口盖住    点击会落到别人身上
+    - 客户区一片纯色    窗口出来了但没画内容（白屏/黑屏）
+
+    分开报，是因为这四种的处理办法完全不同：前两种等一等会自己好，第三种
+    要去处理置顶窗口，第四种只能重启那个应用。
+    """
+
+    if not IS_WINDOWS or not hwnd:
+        return False, "窗口句柄无效"
+    hwnd = int(hwnd)
+    if not is_window(hwnd):
+        return False, "窗口已经不在了"
+    if is_minimized(hwnd):
+        return False, "窗口被最小化了"
+    if is_cloaked(hwnd):
+        return False, "窗口被系统藏起来了（托盘或其它虚拟桌面）"
+    if not is_window_visible(hwnd):
+        return False, "窗口不可见"
+    if not is_responding(hwnd, timeout_ms):
+        return False, "消息循环没有响应"
+    if exposed_ratio(hwnd) < 0.6:
+        return False, "窗口被其它窗口盖住了"
+    if not has_content(hwnd, samples):
+        return False, "窗口没有画出内容"
+    return True, ""
 
 
 def foreground_window() -> int:
@@ -840,11 +975,13 @@ def enumerate_windows() -> list[dict[str, Any]]:
     def callback(hwnd: int, _lparam: int) -> bool:
         try:
             if user32.IsWindowVisible(hwnd):
-                rect = get_window_rect(hwnd)
+                minimized = is_minimized(hwnd)
+                rect = (normal_rect(hwnd) if minimized else None) or get_window_rect(hwnd)
                 if rect and rect["width"] >= 320 and rect["height"] >= 240:
                     info = window_info(hwnd)
                     if info["title"]:
                         info["rect"] = rect
+                        info["minimized"] = minimized
                         windows.append(info)
         except Exception:
             pass
@@ -1076,6 +1213,11 @@ def activate_window(hwnd: int, geometry: Optional[dict[str, Any]] = None) -> boo
 
     if not is_window(hwnd):
         return False
+    # 消息循环卡住的窗口切不过去。下面每一个调用（ShowWindow、
+    # BringWindowToTop、SetForegroundWindow）都会同步给目标窗口发消息，
+    # 它不处理，这里就一直等。先问一句，比事后靠超时兜底便宜得多。
+    if not is_responding(hwnd):
+        return False
     if is_cloaked(hwnd):
         # 被 DWM 遮蔽（收进托盘、在别的虚拟桌面）：先让它真的回到屏幕上。
         # 不先做这一步，后面的 SetForegroundWindow 会"成功"但用户看不见。
@@ -1145,21 +1287,87 @@ def _attach_foreground(hwnd: int) -> bool:
                 pass
 
 
-def ensure_foreground(hwnd: int, geometry: Optional[dict[str, Any]] = None, attempts: int = 4) -> bool:
+def _bounded_call(func: Any, timeout: float, *args: Any, **kwargs: Any) -> tuple[bool, Any]:
+    """在独立线程里跑一个可能永远不返回的 Win32 调用。
+
+    超时就把它丢下不管：线程是 daemon，不会拖住进程退出；它要是之后自己
+    返回了，结果直接丢掉。SetForegroundWindow 卡在一个不处理消息的窗口上
+    时，没有任何 API 能把它叫回来——把它挪到别的线程是唯一能保证调用方
+    一定往下走的办法。
+    """
+
+    box: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            box["value"] = func(*args, **kwargs)
+        except Exception:
+            box["failed"] = True
+
+    thread = threading.Thread(target=runner, name="cuerelay-win32", daemon=True)
+    thread.start()
+    thread.join(max(0.05, float(timeout)))
+    if thread.is_alive():
+        return False, None
+    return True, box.get("value")
+
+
+def input_desktop_active() -> Optional[bool]:
+    """只读查询当前线程所在桌面是否接收输入。查询不可用时交给前台检查。"""
+    if not IS_WINDOWS:
+        return None
+    get_desktop = user32.GetThreadDesktop
+    get_desktop.argtypes = [DWORD]
+    get_desktop.restype = wintypes.HANDLE
+    query = user32.GetUserObjectInformationW
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD)]
+    query.restype = wintypes.BOOL
+    desktop = get_desktop(kernel32.GetCurrentThreadId())
+    active = wintypes.BOOL()
+    if desktop and query(desktop, 6, ctypes.byref(active), ctypes.sizeof(active), None):  # UOI_IO
+        return bool(active.value)
+    return None
+
+
+def ensure_foreground(
+    hwnd: int,
+    geometry: Optional[dict[str, Any]] = None,
+    attempts: int = 4,
+    budget: float = 3.0,
+) -> bool:
     """切到前台并确认它真的在屏幕上。
 
     只看 GetForegroundWindow 不够：被 DWM 遮蔽的窗口也能成为"前台窗口"，
     但屏幕上什么都没有，截屏截到的是壁纸。
+
+    budget 是整条流程的总时限，不是每次尝试的时限。目标窗口卡住时
+    activate_window 里的 SetForegroundWindow 可能永远不返回，所以它被放进
+    独立线程跑，超时就放弃这次尝试。没有这个上限，调用它的后台线程会被一个
+    死窗口拖住——界面就永远停在"正在启动…"，用户只能去结束进程。
     """
 
+    hwnd = int(hwnd)
+    deadline = time.monotonic() + max(0.4, float(budget))
     for index in range(max(1, attempts)):
-        if foreground_window() == int(hwnd) and not is_cloaked(hwnd):
+        if foreground_window() == hwnd and not is_cloaked(hwnd):
             return True
-        activate_window(hwnd, geometry if index == 0 else None)
-        if foreground_window() == int(hwnd) and not is_cloaked(hwnd):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        finished, _ = _bounded_call(
+            activate_window,
+            min(remaining, 1.2),
+            hwnd,
+            geometry if index == 0 else None,
+        )
+        if not finished:
+            # 一次切换超过 1.2 秒还没回来，窗口基本可以确定是卡住的。
+            # 再试只会再卡一次，不如直接认输。
+            break
+        if foreground_window() == hwnd and not is_cloaked(hwnd):
             return True
-        time.sleep(0.15)
-    return foreground_window() == int(hwnd) and not is_cloaked(hwnd)
+        time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
+    return foreground_window() == hwnd and not is_cloaked(hwnd)
 
 
 def set_topmost(hwnd: int, enabled: bool) -> None:

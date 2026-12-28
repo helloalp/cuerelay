@@ -45,7 +45,7 @@ from .overlay import Overlay, apply_event
 from .palette import Command, CommandPalette
 from .theme import Theme
 from .tidy import TidyDialog
-from .widgets import Button, Field, ScrollArea, Segmented, Switch, TextArea, card, dispatch_wheel
+from .widgets import Button, Field, ScrollArea, Segmented, Switch, TextArea, card, dispatch_wheel, add_text_scrollbar
 
 ACTION_OPTIONS = (("click", "点击发送"), ("enter", "Enter 发送"))
 SCHEDULE_OPTIONS = (("once", "单次"), ("daily", "每天"), ("interval", "间隔"))
@@ -99,6 +99,7 @@ class App:
         self.selected_id: Optional[str] = None
         self.draft = _empty_draft()
         self._baseline: Optional[tuple] = None
+        self._task_drafts: dict[Optional[str], tuple[dict, Optional[tuple], float, str, float]] = {}
         self._row_widgets: dict[str, dict[str, Any]] = {}
         # 任务列表的控件池。以前每刷新一次就把整列控件销毁重建，Tk 在 Windows
         # 上不做双缓冲，重建过程中会露出底色——就是那一下频闪。改成建一次、
@@ -129,6 +130,7 @@ class App:
 
         self._palette: Optional[CommandPalette] = None
         self._apps_poll_id: Optional[str] = None
+        self._opening_target = False
         self._log_mode = "log"
         self._snippet_signature: Optional[tuple] = None
 
@@ -136,6 +138,7 @@ class App:
         # 否则会盖在目标窗口上，正好挡住自动化要点的位置。
         self._hotkey: Optional[GlobalHotkey] = None
         self._hidden_for_action = False
+        self._before_action_state = "normal"
 
         # 托盘。_in_tray 表示"窗口是用户主动收起来的"，执行完任务不能顺手把它
         # 弹回来——那会让用户以为程序自己跳出来了。
@@ -167,6 +170,7 @@ class App:
         self.refresh_tasks(force=True)
         if not self._select_initial_task():
             self._sync_editor_from_draft()
+            self._baseline = self._editor_signature()
             self._set_status(f"配置文件：{config.DATA_PATH.name}")
         self._refresh_apps()
         self._apps_poll_id = self.root.after(2500, self._poll_apps)
@@ -259,7 +263,7 @@ class App:
         except tk.TclError:
             pass
         theme.detect_fonts(self.root)
-        self.root.title(config.APP_NAME)
+        self.root.title(f"{config.APP_NAME} {config.APP_VERSION}")
         if config.ICON_PATH.exists():
             try:
                 self.root.iconbitmap(default=str(config.ICON_PATH))
@@ -268,6 +272,7 @@ class App:
         self.root.configure(bg=theme.c("bg"))
         self.root.minsize(theme.px(880), theme.px(580))
         self.root.bind_all("<MouseWheel>", dispatch_wheel)
+        self.root.bind("<FocusIn>", self._restore_topmost_on_focus, add="+")
         # 最小化时收进托盘。绑在 root 上，子控件的 Unmap 会冒泡上来。
         self.root.bind("<Unmap>", self._on_unmap, add="+")
 
@@ -360,9 +365,9 @@ class App:
             troughcolor=theme.c("bg"),
             background=theme.c("border_strong"),
             bordercolor=theme.c("bg"),
-            arrowcolor=theme.c("bg"),
-            arrowsize=0,
-            width=theme.px(9),
+            arrowcolor=theme.c("text_3"),
+            arrowsize=theme.px(14),
+            width=theme.px(14),
             relief="flat",
         )
         style.map(
@@ -475,6 +480,8 @@ class App:
         self._build_apps_view(self.views["apps"])
         self._build_log_view(self.views["log"])
         self._build_settings_view(self.views["settings"])
+        for key in ("settings", "apps"):
+            self._fit_page_labels(self.views[key])
 
     def _page_header(
         self,
@@ -510,13 +517,29 @@ class App:
             font=theme.font("small"),
             anchor="w",
         )
-        meta_label.pack(side="left", padx=(theme.px(10), 0))
+
         # 从右往左排，最后传进来的那个按钮落在最右边——也就是主按钮。
         for text, command, kind in reversed(actions):
             Button(head, theme, text, command, kind=kind, size="sm").pack(
                 side="right", padx=(theme.px(6), 0)
             )
+        meta_label.configure(justify="left", wraplength=theme.px(420))
+        meta_label.pack(side="left", fill="x", expand=True, padx=(theme.px(10), 0))
+        meta_label.bind("<Configure>", self._fit_wrapped_label, add="+")
         return head, meta_label
+
+    @staticmethod
+    def _fit_wrapped_label(event):
+        width = max(24, event.width - 8)
+        if event.width > 12 and int(event.widget.cget("wraplength")) != width:
+            event.widget.configure(wraplength=width)
+
+    def _fit_page_labels(self, parent):
+        for child in parent.winfo_children():
+            if isinstance(child, tk.Label) and int(child.cget("wraplength")) > 0:
+                child.bind("<Configure>", self._fit_wrapped_label, add="+")
+            elif isinstance(child, (tk.Frame, tk.Canvas)):
+                self._fit_page_labels(child)
 
     def _build_statusbar(self) -> None:
         theme = self.theme
@@ -949,6 +972,21 @@ class App:
             self.store.touch_snippet(snippet_id)
             self.refresh_snippets(force=True)
 
+    def _begin_prefilled_task(self) -> bool:
+        if self.selected_id is None:
+            if not self._confirm_discard():
+                return False
+        else:
+            if None in self._task_drafts:
+                if not messagebox.askyesno("新建任务", "已有未保存的新任务，是否替换该草稿？", parent=self.root):
+                    return False
+                self._task_drafts.pop(None)
+            self._stash_editor()
+        self.selected_id = None
+        self.draft = _empty_draft()
+        self.editor_scroll.scroll_to_top()
+        return True
+
     def snippet_to_task(self) -> None:
         """把片段变成一条新任务草稿。不直接保存，先让用户定计划。"""
 
@@ -956,14 +994,16 @@ class App:
         if not content.strip():
             self._set_snippet_state("内容不能为空", "danger")
             return
-        if not self._confirm_discard():
+        if not self._begin_prefilled_task():
             return
-        self.selected_id = None
-        self.draft = _empty_draft()
         self.draft["name"] = self.snippet_name_var.get().strip()
         self.draft["content"] = content
         self._sync_editor_from_draft()
-        self._baseline = None
+        self._baseline = ()
+        self.editor_title.configure(text="新建任务")
+        self.delete_button.set_enabled(False)
+        self.editor_state.configure(text="未保存")
+        self._apply_selection()
         self.show_view("tasks")
         self._set_status("已填入新任务，选好计划后保存")
 
@@ -1124,8 +1164,8 @@ class App:
         self._app_card(
             body,
             "codex",
-            "Codex",
-            "消息最终发到这里。没开的时候执行任务会先把它拉起来。",
+            "ChatGPT / Codex",
+            "优先恢复已有窗口，未运行时再启动。",
             [
                 ("启动", lambda: self._app_launch_codex(), "primary"),
                 ("关闭", lambda: self._app_close_codex(), "ghost"),
@@ -1259,10 +1299,11 @@ class App:
             anchor="w",
         )
         status.pack(side="left", padx=(theme.px(12), 0))
+        buttons = {}
         for text, command, kind in reversed(actions):
-            Button(head, theme, text, command, kind=kind, size="sm").pack(
-                side="right", padx=(theme.px(6), 0)
-            )
+            button = Button(head, theme, text, command, kind=kind, size="sm")
+            button.pack(side="right", padx=(theme.px(6), 0))
+            buttons[text] = button
 
         path = tk.Label(
             body,
@@ -1275,7 +1316,7 @@ class App:
             wraplength=theme.px(620),
         )
         path.pack(fill="x", padx=pad, pady=(theme.px(8), pad))
-        self.app_cards[key] = {"status": status, "path": path, "hint": hint}
+        self.app_cards[key] = {"status": status, "path": path, "hint": hint, "buttons": buttons}
 
     def _refresh_apps(self) -> None:
         if not hasattr(self, "app_cards") or not self.app_cards:
@@ -1289,11 +1330,16 @@ class App:
             card = self.app_cards.get("codex")
             if card:
                 card["status"].configure(text=status, fg=theme.tone(tone))
+                button = card["buttons"]["启动"]
+                caption = ("正在连接…" if self._opening_target else "启动" if status == "未运行"
+                           else "恢复窗口" if status in ("在后台", "已最小化") else "切到前台")
+                button.set_text(caption)
+                button.set_enabled(not self._opening_target)
                 hint = card["hint"]
                 if "被遮挡" in status:
                     # 被挡住时识别和写入都还能用（走离屏渲染），只是用户的点击
                     # 会落到挡着它的那个程序上。说清楚，别让人以为程序坏了。
-                    hint = "窗口被别的程序盖住了；自动发送仍然可用，但点击会落到挡着它的窗口上。"
+                    hint = "其他窗口遮挡了目标区域，执行时将尝试前置并核对点击位置。"
                 card["path"].configure(text=f"{hint}   {codex.launch_target()}")
 
             path = str(settings.get("v2ray_path") or "")
@@ -1309,35 +1355,54 @@ class App:
                 )
             if path and self.v2ray_path_var.get() != path:
                 self.v2ray_path_var.set(path)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._set_status(f"读取应用状态失败：{friendly_error(exc)}")
 
     # -- 应用动作 ------------------------------------------------------
 
-    def _app_worker(self, label: str, worker: Callable[[], str]) -> None:
+    def _app_worker(self, label: str, worker: Callable[[], str], foreground: bool = False) -> None:
         """启动/关闭可能要几秒，放到后台线程，结果通过事件队列回到界面。"""
 
+        if foreground:
+            if self._opening_target or self._hidden_for_action:
+                self._set_status("正在执行窗口操作，请稍候。")
+                return
+            self._opening_target = True
+            self.log("info", f"{label} · 开始查找主窗口")
+            self._refresh_apps()
+            # 主窗口若置顶会挡住目标，用户切回 CueRelay 时恢复置顶偏好。
+            if self.root.winfo_viewable():
+                self._restore_pin = True
+                self.root.attributes("-topmost", False)
+                self.root.lower()
         self._set_status(f"{label}…")
 
         def run() -> None:
+            result = "foreground" if foreground else None
             try:
                 message = worker()
                 self.emit("log", ("success", message or f"{label}完成"))
             except Exception as exc:
+                if foreground:
+                    result = "foreground_failed"
                 self.emit("log", ("error", f"{label}失败：{friendly_error(exc)}"))
             finally:
-                self.emit("apps", None)
+                self.emit("apps", result)
 
         threading.Thread(target=run, daemon=True).start()
 
     def _app_launch_codex(self) -> None:
         def worker() -> str:
-            window = apps_module.codex_app(self.store.settings(), self.log_async).ensure_visible()
+            spec = apps_module.codex_app(self.store.settings(), self.log_async)
+            window = spec.ensure_visible()
             if window is None:
                 raise RuntimeError("没能把 Codex 拉到前台")
+            healthy, reason = spec.wait_healthy(int(window["hwnd"]))
+            if not healthy:
+                raise RuntimeError(f"已找到 Codex，窗口未就绪：{reason}")
             return "Codex 已在前台"
 
-        self._app_worker("启动 Codex", worker)
+        self._app_worker("启动或恢复 Codex", worker, foreground=True)
 
     def _app_close_codex(self) -> None:
         def worker() -> str:
@@ -1476,9 +1541,12 @@ class App:
             window = apps_module.start_codex(self.store.settings(), self.log_async)
             if window is None:
                 raise RuntimeError("Codex 没能起来")
+            health = window.get("health") or {}
+            if not health.get("ok", True):
+                raise RuntimeError(f"Codex 窗口无响应：{health.get('reason') or '原因不明'}")
             return "v2rayN 与 Codex 都已就绪"
 
-        self._app_worker("一键启动", worker)
+        self._app_worker("一键启动", worker, foreground=True)
 
     def _app_detect_v2ray(self) -> None:
         def worker() -> str:
@@ -1511,15 +1579,13 @@ class App:
     def new_lifecycle_task(self, kind: str) -> None:
         """从「应用」页直接建一个定时开关任务。"""
 
-        if not self._confirm_discard():
+        if not self._begin_prefilled_task():
             return
-        self.selected_id = None
-        self.draft = _empty_draft()
         self.draft["kind"] = kind
         self.draft["name"] = "启动 Codex" if kind == "launch" else "关闭 Codex"
         self.draft["schedule"] = "daily"
         self._sync_editor_from_draft()
-        self._baseline = self._editor_signature()
+        self._baseline = ()
         self.editor_title.configure(text="新建任务")
         self.delete_button.set_enabled(False)
         self.editor_state.configure(text="", fg=self.theme.c("text_3"))
@@ -1728,6 +1794,7 @@ class App:
             spacing3=theme.px(2),
             state="disabled",
         )
+        self.log_scrollbar = add_text_scrollbar(self.log_text)
         self.log_text.pack(fill="both", expand=True, padx=1, pady=1)
         for level, color in (
             ("info", theme.c("text_2")),
@@ -2137,7 +2204,7 @@ class App:
         lock_row = tk.Frame(inner, bg=theme.c("surface"))
         lock_row.pack(fill="x")
         Button(
-            lock_row, theme, "锁定当前窗口", self._lock_target_window, kind="subtle", size="sm"
+            lock_row, theme, "锁定目标主窗口", self._lock_target_window, kind="subtle", size="sm"
         ).pack(side="left")
         Button(
             lock_row, theme, "取消锁定", self._clear_target_window, kind="ghost", size="sm"
@@ -2258,6 +2325,8 @@ class App:
     def show_view(self, key: str) -> None:
         if key not in self.views:
             return
+        if self.view == "tasks" and key != "tasks":
+            self._sync_draft_from_editor()
         self.view = key
         self._apply_view()
 
@@ -2287,8 +2356,7 @@ class App:
                 not self._chats_loaded or codexdb.is_stale(self._library)
             ):
                 self.scan_conversations()
-        elif self.view == "log":
-            self._render_log()
+
 
     def _poll_apps(self) -> None:
         """应用页的状态会随外部变化（用户自己关掉、托盘恢复），定时刷一下。
@@ -2300,6 +2368,8 @@ class App:
         try:
             if self.view == "apps":
                 self._refresh_apps()
+            if self.root.winfo_viewable() and not self._hidden_for_action:
+                self._refresh_target()
         except tk.TclError:
             return
         try:
@@ -2743,14 +2813,42 @@ class App:
         for task_id in self._row_widgets:
             self._paint_row(task_id)
 
+    def _stash_editor(self) -> None:
+        # 暂存不写入任务库，也不改变定时器。None 表示尚未保存的新任务。
+        if self._is_dirty() or self._baseline is None:
+            text = self.prompt_area.text
+            self._task_drafts[self.selected_id] = (
+                dict(self.draft), self._baseline, self.editor_scroll.canvas.yview()[0],
+                text.index("insert"), text.yview()[0],
+            )
+        else:
+            self._task_drafts.pop(self.selected_id, None)
+
+    def _resume_editor(self) -> None:
+        key = self.selected_id
+        state = self._task_drafts.pop(key, None)
+        if state is None:
+            self.editor_scroll.scroll_to_top()
+            return
+        self.draft, self._baseline, position, cursor, text_position = state
+        self._sync_editor_from_draft()
+        self.prompt_area.text.mark_set("insert", cursor)
+        self.editor_state.configure(text="已恢复未保存的草稿", fg=self.theme.c("warning"))
+        self._set_status("草稿仅在本次运行中保留，保存后才会更新计划")
+
+        def restore():
+            if self.selected_id == key:
+                self.editor_scroll.canvas.yview_moveto(position)
+                self.prompt_area.text.yview_moveto(text_position)
+        self.root.after_idle(restore)
+
     def select_task(self, task_id: str) -> None:
         if task_id == self.selected_id:
-            return
-        if not self._confirm_discard():
             return
         task = self.store.get(task_id)
         if not task:
             return
+        self._stash_editor()
         self.selected_id = task_id
         # 选中的任务落在收起的分组里时先展开，否则列表上看不出它被选中了。
         group = store_module.state_group(task)
@@ -2759,6 +2857,7 @@ class App:
             self.refresh_tasks(force=True)
         self._apply_selection()
         self._load_task(task)
+        self._resume_editor()
 
     def _load_task(self, task: dict[str, Any]) -> None:
         # 没有计划时间的任务（已完成、失败、暂停）不能回填"现在"：那个时间点往往
@@ -2866,8 +2965,6 @@ class App:
     def _confirm_discard(self) -> bool:
         if not self._is_dirty():
             return True
-        if not self.draft["content"].strip() and not self.draft["name"]:
-            return True
         return messagebox.askyesno(
             "放弃修改",
             "当前编辑的内容还没有保存，切换后会丢失。继续吗？",
@@ -2879,7 +2976,9 @@ class App:
     # ------------------------------------------------------------------
 
     def new_task(self) -> None:
-        if not self._confirm_discard():
+        if self.selected_id is not None:
+            self._stash_editor()
+        elif not self._confirm_discard():
             return
         self.selected_id = None
         self.draft = _empty_draft()
@@ -2890,6 +2989,7 @@ class App:
         self.editor_state.configure(text="", fg=self.theme.c("text_3"))
         self._apply_selection()
         self._set_status("新建任务")
+        self._resume_editor()
 
     def _retry_limit(self) -> int:
         try:
@@ -2972,7 +3072,9 @@ class App:
                 task_id = str(created["id"])
                 self.draft["id"] = task_id
                 message = "已保存"
+            self._task_drafts.pop(self.selected_id, None)
             self.selected_id = task_id
+            self.editor_state.configure(text="已保存", fg=self.theme.c("success"))
             self._baseline = self._editor_signature()
             self._list_signature = None
             self.refresh_tasks(force=True)
@@ -3008,6 +3110,7 @@ class App:
         ):
             return
         self.store.delete(target)
+        self._task_drafts.pop(target, None)
         self.log("info", f"已删除：{task.get('name')}")
         self._list_signature = None
         if self.draft["id"] != target:
@@ -3023,6 +3126,7 @@ class App:
         self.editor_state.configure(text="", fg=self.theme.c("text_3"))
         self.refresh_tasks(force=True)
         self._set_status("已删除")
+        self._resume_editor()
 
     def duplicate_task(self, task_id: str) -> None:
         task = self.store.get(task_id)
@@ -3057,6 +3161,8 @@ class App:
 
     def _apply_tidy(self, task_ids: list[str]) -> None:
         removed = self.store.delete_many(task_ids)
+        for key in task_ids:
+            self._task_drafts.pop(key, None)
         if self.draft["id"] and self.draft["id"] in set(task_ids):
             self.selected_id = None
             self.draft = _empty_draft()
@@ -3065,6 +3171,7 @@ class App:
             self.editor_title.configure(text="新建任务")
             self.delete_button.set_enabled(False)
             self.editor_state.configure(text="", fg=self.theme.c("text_3"))
+            self._resume_editor()
         if self.selected_id and not self.store.get(self.selected_id):
             self.selected_id = None
         self._list_signature = None
@@ -3090,7 +3197,9 @@ class App:
             font=theme.font("body"),
         )
         menu.add_command(label="暂停" if enabled else "启用", command=lambda: self.toggle_task(task_id))
-        menu.add_command(label="立即运行", command=lambda: self.run_task(task_id))
+        menu.add_command(label="运行已保存版本", command=lambda: self.run_task(task_id))
+        if task_id in self._task_drafts or (self.selected_id == task_id and self._is_dirty()):
+            menu.add_command(label="放弃未保存的修改", command=lambda: self._discard_task_draft(task_id))
         menu.add_separator()
         menu.add_command(label="复制一份", command=lambda: self.duplicate_task(task_id))
         menu.add_command(label="删除", command=lambda: self.delete_task(task_id))
@@ -3104,6 +3213,14 @@ class App:
             except tk.TclError:
                 pass
 
+    def _discard_task_draft(self, task_id: str) -> None:
+        task = self.store.get(task_id)
+        if task and messagebox.askyesno("放弃草稿", "恢复这条任务上次保存的版本？", parent=self.root):
+            self._task_drafts.pop(task_id, None)
+            if task_id == self.selected_id:
+                self._load_task(task)
+            self._set_status("已放弃这条任务的未保存修改")
+
     def toggle_task(self, task_id: str) -> None:
         task = self.store.get(task_id)
         if not task:
@@ -3115,6 +3232,17 @@ class App:
             status="waiting" if enabled else "paused",
             last_error="",
         )
+        if self.selected_id == task_id:
+            self.enabled_var.set(enabled)
+            self.draft["enabled"] = enabled
+            if self._baseline:
+                self._baseline = (*self._baseline[:-1], enabled)
+        if task_id in self._task_drafts:
+            draft, baseline, *position = self._task_drafts[task_id]
+            draft["enabled"] = enabled
+            if baseline:
+                baseline = (*baseline[:-1], enabled)
+            self._task_drafts[task_id] = (draft, baseline, *position)
         self._list_signature = None
         self.refresh_tasks(force=True)
         if self.scheduler:
@@ -3127,7 +3255,8 @@ class App:
             messagebox.showinfo("立即运行", "请先在左侧选择一个任务。", parent=self.root)
             return
         if (
-            not self.store.setting("recognition_enabled", True)
+            not is_lifecycle(self.store.get(task_id) or {})
+            and not self.store.setting("recognition_enabled", True)
             and not self.store.setting("anchor_composer")
             and not self.store.setting("composer_rect")
         ):
@@ -3296,34 +3425,24 @@ class App:
             return f"已锁定：{name or '未命名窗口'}"
         if title:
             return f"按标题锁定：{title}"
-        return "没有锁定，按关键词找"
+        return "自动选择主窗口，优先匹配目标应用进程"
 
     def _lock_target_window(self) -> None:
-        """把当前前台窗口记下来，之后只操作它。
-
-        有些程序同时开着好几个同进程的窗口（主窗口、浮窗、预览窗），按关键词
-        挑总会挑错。锁定之后就不再猜了——窗口关掉会自动退回关键词。
-        """
-
-        hwnd = winapi.foreground_window()
-        if not hwnd:
-            self._set_status("没有拿到前台窗口")
+        settings = self._target_settings()
+        settings.update(target_window_hwnd=0, target_window_title="", target_window_process="")
+        info = apps_module.locate_target(settings, self.root_hwnd)
+        if not info:
+            self._set_status("没有可锁定的目标主窗口，请先启动或恢复应用。")
             return
-        if winapi.is_tool_window(hwnd):
-            self._set_status("前台是一个辅助窗口，先点一下主窗口再锁定")
-            return
-        info = winapi.window_info(hwnd)
-        title = str(info.get("title") or "").strip()
-        if not title:
-            self._set_status("前台窗口没有标题，没法锁定")
-            return
-        self.store.update_settings(target_window_hwnd=int(hwnd), target_window_title=title)
-        self.lock_window_var.set(self._lock_window_text(self.store.settings))
-        self._set_status(f"已锁定窗口：{title}")
+        title = str(info.get("title") or "")
+        self.store.update_settings(target_window_hwnd=info["hwnd"], target_window_title=title,
+                                   target_window_process=info["process_name"])
+        self.lock_window_var.set(self._lock_window_text(self.store.settings()))
+        self._set_status(f"已锁定目标：{title or info['process_name']} · HWND={info['hwnd']}")
 
     def _clear_target_window(self) -> None:
-        self.store.update_settings(target_window_hwnd=0, target_window_title="")
-        self.lock_window_var.set(self._lock_window_text(self.store.settings))
+        self.store.update_settings(target_window_hwnd=0, target_window_title="", target_window_process="")
+        self.lock_window_var.set(self._lock_window_text(self.store.settings()))
         self._set_status("已取消窗口锁定")
 
     def _save_window_policy(self) -> None:
@@ -3366,12 +3485,21 @@ class App:
         if value == self.theme.mode:
             return
         self._sync_draft_from_editor()
+        snippet = self.snippet_area.get()
+        scroll = self.editor_scroll.canvas.yview()[0]
         self.store.update_settings(theme=value)
         self.theme = Theme(value, winapi.get_system_dpi())
         self.overlay.retheme(self.theme)
         self._build()
         self.refresh_tasks(force=True)
         self._sync_editor_from_draft()
+        self.editor_title.configure(text="编辑任务" if self.selected_id else "新建任务")
+        self.delete_button.set_enabled(bool(self.selected_id))
+        self.snippet_title.configure(text="编辑片段" if self.selected_snippet_id else "新建片段")
+        self.snippet_delete_button.set_enabled(bool(self.selected_snippet_id))
+        self.snippet_area.set(snippet)
+        self.refresh_snippets(force=True)
+        self.root.after_idle(lambda: self.editor_scroll.canvas.yview_moveto(scroll))
         self._refresh_anchor_labels()
         self._set_status("主题已切换")
 
@@ -3380,6 +3508,12 @@ class App:
         self.store.update_settings(always_on_top=enabled)
         self._apply_topmost()
         self._set_status("窗口置顶已开启" if enabled else "窗口置顶已关闭")
+
+    def _restore_topmost_on_focus(self, event):
+        if (event.widget is self.root and not self._opening_target
+                and getattr(self, "_restore_pin", False)):
+            self._restore_pin = False
+            self._apply_topmost()
 
     def _apply_topmost(self) -> None:
         enabled = bool(self.topmost_var.get())
@@ -3396,25 +3530,36 @@ class App:
         except Exception as exc:
             self._set_status(f"无法打开目录：{friendly_error(exc)}")
 
-    def _target_keywords(self) -> list[str]:
-        return winapi.parse_keywords(self.keywords_var.get())
+    def _target_settings(self):
+        settings = self.store.settings()
+        settings["target_keywords"] = self.keywords_var.get().strip()
+        return settings
+
+    def _refresh_target(self, manual=False):
+        try:
+            settings = self._target_settings()
+            window = apps_module.locate_target(settings, self.root_hwnd, include_hidden=True)
+            if window:
+                name = window.get("title") or window["process_name"]
+                status = apps_module.window_state(window)
+                self.target_var.set(f"{self._short(name, 20)} · {status}")
+                if manual:
+                    self.store.update_settings(target_title=window["title"], target_process=window["process_name"])
+                    self.log("info", f"已找到 {window['process_name']} · {status} · HWND={window['hwnd']}")
+                return window
+            running = apps_module.managed_target(settings) and apps_module.target_app(settings).running()
+            state = "进程已运行，等待主窗口" if running else "未找到目标主窗口"
+            self.target_var.set(state)
+            if manual:
+                self.log("warning", state)
+        except Exception as exc:
+            self.target_var.set("检测异常")
+            if manual:
+                self.log("error", f"检测失败：{friendly_error(exc)}")
+        return None
 
     def detect_target(self) -> None:
-        try:
-            window = winapi.find_target_window(self._target_keywords(), exclude_hwnd=self.root_hwnd)
-        except Exception as exc:
-            self._set_status(f"检测失败：{friendly_error(exc)}")
-            return
-        if not window:
-            self.target_var.set("未找到目标窗口")
-            self._set_status("未找到目标窗口，请确认应用已打开")
-            return
-        self.store.update_settings(
-            target_title=str(window.get("title") or ""),
-            target_process=str(window.get("process_name") or ""),
-        )
-        self.target_var.set(f"目标：{self._short(str(window.get('title') or window.get('process_name')))}")
-        self._set_status(f"已找到：{window.get('title') or window.get('process_name')}")
+        self._refresh_target(manual=True)
 
     @staticmethod
     def _short(text: str, limit: int = 28) -> str:
@@ -3430,9 +3575,21 @@ class App:
         except tk.TclError:
             pass
         try:
-            winapi.ensure_foreground(hwnd)
-            time.sleep(0.35)
-            return locator.grab(hwnd)
+            if winapi.input_desktop_active() is False or not winapi.ensure_foreground(hwnd):
+                self._set_status("无法确认目标窗口在前台，未采集画面。")
+                return None
+            # 恢复窗口和隐藏预览都会触发重绘。只在位置稳定、画面可见时取样。
+            previous = None
+            for delay in (.16, .22, .35, .50):
+                time.sleep(delay)
+                current = winapi.get_client_rect(hwnd)
+                if (current and current == previous and winapi.foreground_window() == hwnd
+                        and winapi.exposed_ratio(hwnd) >= .8):
+                    frame = locator.grab(hwnd)
+                    if frame and frame.rect == current:
+                        return frame
+                previous = current
+            return None
         except Exception as exc:
             self._set_status(f"截图失败：{friendly_error(exc)}")
             return None
@@ -3445,26 +3602,46 @@ class App:
                 pass
 
     def calibrate(self) -> None:
-        try:
-            window = winapi.find_target_window(self._target_keywords(), exclude_hwnd=self.root_hwnd)
-        except Exception as exc:
-            messagebox.showerror("识别失败", friendly_error(exc), parent=self.root)
-            return
-        if not window:
-            messagebox.showwarning(
-                "没有找到目标窗口",
-                "请先打开目标应用，或到设置里调整窗口关键词。",
-                parent=self.root,
-            )
-            return
+        settings = self._target_settings()
+        window = self._refresh_target(manual=True)
+        if window and window.get("visible", True) and not window.get("minimized"):
+            self._preview_window(window, retry=True)
+        else:
+            self._recover_preview(settings)
 
+    def _recover_preview(self, settings):
+        if not settings.get("auto_launch_target", True):
+            self._set_status("没有可用于预览的窗口，请先在应用页恢复窗口。")
+            return
+        if self._opening_target or self._hidden_for_action:
+            self._set_status("正在恢复应用，请稍候。")
+            return
+        self._opening_target = True
+        self._set_status("正在恢复目标主窗口，随后自动识别…")
+
+        def recover():
+            try:
+                restored = apps_module.recover_target(settings, self.log_async)
+                self.emit("calibration_ready", restored)
+            except Exception as exc:
+                self.emit("calibration_ready", friendly_error(exc))
+
+        threading.Thread(target=recover, daemon=True).start()
+
+
+    def _preview_window(self, window, retry=False) -> None:
         hwnd = int(window["hwnd"])
         frame = self._capture_target(hwnd)
         if frame is None:
-            messagebox.showwarning("无法截图", "无法读取目标窗口画面。", parent=self.root)
+            settings = self._target_settings()
+            if retry and settings.get("auto_launch_target") and apps_module.managed_target(settings):
+                self.log("warning", "首次截图未成功，重新查找主窗口后再试一次。")
+                self._recover_preview(settings)
+                return
+            messagebox.showwarning("无法截图", "目标窗口未稳定显示、失去焦点或被遮挡。请检查窗口后重试。", parent=self.root)
             return
 
-        CalibrationDialog(
+        dialog = CalibrationDialog(
             self.root,
             self.theme,
             self.store.settings(),
@@ -3473,6 +3650,9 @@ class App:
             recapture=lambda: self._capture_target(hwnd),
             on_save=self._apply_calibration,
         )
+
+        self.log("info", f"校准预览 {config.APP_VERSION} · {frame.width}×{frame.height} · "
+                 f"输入框={dialog.source} · 按钮={dialog.kind} · 搜索={dialog.search_source if dialog.search else '未定位'}")
 
     def _apply_calibration(self, patch: dict[str, Any]) -> None:
         self.store.update_settings(**patch)
@@ -3538,11 +3718,9 @@ class App:
                     variable.set("已保存")
             else:
                 variable.set("未设置")
-        title = str(settings.get("target_title") or "")
-        if title:
-            self.target_var.set(f"目标：{self._short(title)}")
+        self._refresh_target()
         stamp = str(settings.get("calibrated_at") or "")
-        self.calibrated_var.set(f"上次识别：{config.format_datetime(stamp)}" if stamp else "尚未识别过目标窗口")
+        self.calibrated_var.set(f"上次保存校准：{config.format_datetime(stamp)}" if stamp else "尚未保存自动校准结果")
 
     # ------------------------------------------------------------------
     # 调度与事件
@@ -3798,20 +3976,21 @@ class App:
                     # 从这里开始窗口是藏起来的，热键不能把它拉出来。
                     self._hidden_for_action = True
                     try:
+                        self._before_action_state = self.root.state()
                         self.root.withdraw()
                     except tk.TclError:
-                        pass
-                    if isinstance(payload, object) and hasattr(payload, "set"):
+                        continue
+                    if hasattr(payload, "set"):
                         payload.set()
                 elif event == "restore":
                     self._hidden_for_action = False
                     # 用户自己把窗口收进托盘了，任务跑完不能顺手弹回来——
                     # 那看起来像程序自己跳出来了。
-                    if self._in_tray:
+                    if self._in_tray or self._before_action_state == "withdrawn":
                         pass
                     else:
                         try:
-                            self.root.deiconify()
+                            self.root.state(self._before_action_state)
                             self._apply_topmost()
                         except tk.TclError:
                             pass
@@ -3862,7 +4041,20 @@ class App:
                         apply_event(self.overlay, payload)
                     except tk.TclError:
                         pass
+                elif event == "calibration_ready":
+                    self._opening_target = False
+                    if isinstance(payload, dict):
+                        self._preview_window(payload)
+                    else:
+                        self.log("error", f"校准未完成：{payload}")
                 elif event == "apps":
+                    if payload in ("foreground", "foreground_failed"):
+                        self._opening_target = False
+                        if payload == "foreground_failed" and self.root.winfo_viewable():
+                            self._restore_pin = False
+                            self._apply_topmost()
+                            self.root.lift()
+                        self._refresh_target()
                     try:
                         self._refresh_apps()
                     except tk.TclError:
@@ -3890,8 +4082,8 @@ class App:
                             pass
                 elif event == "history":
                     try:
-                        if self.view == "log":
-                            self._render_log()
+                        if self._log_mode == "history":
+                            self._render_history()
                     except tk.TclError:
                         pass
         except queue.Empty:
@@ -3910,10 +4102,12 @@ class App:
             del self._log_lines[: len(self._log_lines) - 600]
         if hasattr(self, "log_text") and (self._log_filter in ("all", level)):
             try:
+                follow = self.log_text.yview()[1] >= 0.999
                 self.log_text.configure(state="normal")
                 self.log_text.insert("end", line + "\n", level)
                 self.log_text.configure(state="disabled")
-                self.log_text.see("end")
+                if follow:
+                    self.log_text.see("end")
             except tk.TclError:
                 pass
         self._set_status(message)

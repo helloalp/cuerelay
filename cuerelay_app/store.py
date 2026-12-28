@@ -36,6 +36,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 备份——窗口关了再开，句柄会变，但标题还在。
     "target_window_hwnd": 0,
     "target_window_title": "",
+    "target_window_process": "",
     # 执行前把目标窗口摆成固定大小。窗口可以是任意大小，识别会跟着走；
     # 但"先摆成已知形状"比"什么都能适应"更稳，尤其是定时任务。
     "force_window_size": False,

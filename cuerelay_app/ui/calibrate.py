@@ -12,7 +12,8 @@ import tkinter as tk
 from typing import Callable, Optional
 
 from .. import locator, vision, winapi
-from ..config import iso_datetime, now_local
+from ..automation import Runner
+from ..config import APP_VERSION, iso_datetime, now_local
 from ..vision import Rect
 from .theme import Theme
 from .widgets import Button, card
@@ -42,7 +43,7 @@ class CalibrationDialog(tk.Toplevel):
         self.search: Optional[Rect] = None
         self._photo = None
 
-        self.title("识别结果")
+        self.title(f"CueRelay {APP_VERSION} · 识别结果")
         self.configure(bg=theme.c("bg"))
         self.transient(master)
         self.resizable(False, False)
@@ -61,7 +62,7 @@ class CalibrationDialog(tk.Toplevel):
         header.pack(fill="x", padx=pad, pady=(pad, theme.px(14)))
         tk.Label(
             header,
-            text="识别结果",
+            text=f"识别结果 · {APP_VERSION}",
             bg=theme.c("bg"),
             fg=theme.c("text"),
             font=theme.font("title"),
@@ -129,29 +130,35 @@ class CalibrationDialog(tk.Toplevel):
     # -- 识别 ----------------------------------------------------------
 
     def _detect(self) -> None:
-        bitmap = self.frame.bitmap
+        loc = locator.Locator({"recognition_enabled": True}, lambda *_: None)
+        self.composer = self.send = self.search = self.slot = None
+        self.kind = vision.SEND_SLOT_UNKNOWN
+        self.search_source = ""
+        self.source = ""
+        self.errors = {}
         try:
-            self.composer = vision.detect_composer(bitmap)
-        except Exception:
-            self.composer = None
-        if self.composer is None:
-            try:
-                self.composer = locator.Locator({}, lambda *_: None).composer_by_text(self.frame)
-            except Exception:
-                self.composer = None
-        if self.composer is not None:
-            try:
-                self.send = vision.detect_send_button(bitmap, self.composer)
-            except Exception:
-                self.send = None
-            try:
-                edge = vision.detect_sidebar_right(bitmap, self.composer.left) or self.composer.left
-                self.search = vision.detect_search_field(bitmap, edge)
-            except Exception:
-                self.search = None
-        else:
-            self.send = None
-            self.search = None
+            self.composer, self.source = loc.visual_composer(self.frame)
+        except Exception as exc:
+            self.errors["composer"] = f"识别异常 · {type(exc).__name__}"
+        if self.composer:
+            self.slot, self.kind = loc.send_slot(self.frame, self.composer)
+            if self.slot and self.kind == vision.SEND_SLOT_SEND:
+                self.send = self.slot.center
+        # 侧栏入口与底部输入框相互独立。和执行路径一样，优先找放大镜。
+        try:
+            edge = vision.detect_sidebar_right(self.frame.bitmap)
+            if edge and edge < self.frame.width * .5:
+                point = Runner(self.settings, lambda *_: None)._magnifier_point(self.frame)
+                if point:
+                    x, y = point
+                    self.search = Rect(x-14, y-14, x+14, y+14)
+                    self.search_source = "放大镜"
+                else:
+                    self.search = vision.detect_search_field(self.frame.bitmap, edge)
+                    self.search_source = "搜索框"
+        except Exception as exc:
+            self.errors["search"] = f"识别异常 · {type(exc).__name__}"
+        self.save_button.set_enabled(self.composer is not None and self.source != "局部遮挡")
 
     def _redetect(self) -> None:
         self.save_button.set_enabled(False)
@@ -166,7 +173,8 @@ class CalibrationDialog(tk.Toplevel):
             self.save_button.set_text("保存")
             self.save_button.set_enabled(True)
         if frame is None:
-            self._set_status("composer", "无法截取目标窗口", "danger")
+            self.save_button.set_enabled(False)
+            self._set_status("composer", "截图失败，画面为上次结果，不能保存", "danger")
             return
         self.frame = frame
         self._detect()
@@ -178,7 +186,8 @@ class CalibrationDialog(tk.Toplevel):
         theme = self.theme
         bitmap = self.frame.bitmap
         try:
-            png, width, height = bitmap.to_png(680, 540)
+            max_height = max(140, min(540, self.winfo_screenheight() - theme.px(364)))
+            png, width, height = bitmap.to_png(min(820, self.winfo_screenwidth()-theme.px(80)), max_height)
             self._photo = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
         except Exception:
             self._photo = None
@@ -191,14 +200,13 @@ class CalibrationDialog(tk.Toplevel):
             if self.search is not None:
                 self._draw_rect(self.search, theme.c("warning"), scale)
             if self.composer is not None:
-                self._draw_rect(self.composer, theme.c("accent"), scale)
-            if self.send is not None:
-                x = self.send[0] / scale
-                y = self.send[1] / scale
+                self._draw_rect(self.composer, theme.c("warning" if self.source == "局部遮挡" else "accent"), scale)
+            if self.slot is not None:
+                x, y = (n / scale for n in self.slot.center)
                 radius = theme.px(9)
                 self.canvas.create_oval(
                     x - radius, y - radius, x + radius, y + radius,
-                    outline=theme.c("success"), width=2,
+                    outline=theme.c("success" if self.send else "warning"), width=2,
                 )
         else:
             self.canvas.configure(width=theme.px(560), height=theme.px(240))
@@ -209,24 +217,24 @@ class CalibrationDialog(tk.Toplevel):
                 font=theme.font("body"),
             )
 
-        if self.composer is None:
-            self._set_status("composer", "未识别", "danger")
+        left, right = vision.detect_chat_bounds(bitmap)
+        columns = 1 + int(left > 0) + int(right < bitmap.width)
+        title = self.window.get("title") or self.window.get("process_name") or "目标窗口"
+        self.target_label.configure(text=f"{title[:30]} · {bitmap.width}×{bitmap.height} · {columns} 栏")
+        if self.source == "局部遮挡":
+            self._set_status("composer", "仅见下半部，请移开遮挡后重新识别", "warning")
+        elif self.composer:
+            self._set_status("composer", f"{self.source} · {self.composer.width}×{self.composer.height}", "success")
         else:
-            self._set_status(
-                "composer",
-                f"已识别 · {self.composer.width}×{self.composer.height}",
-                "success",
-            )
-        self._set_status(
-            "send",
-            "已识别" if self.send else "未识别（发送时改用 Enter）",
-            "success" if self.send else "warning",
-        )
-        self._set_status(
-            "search",
-            "已识别" if self.search else "未识别（目标对话留空即可）",
-            "success" if self.search else "warning",
-        )
+            self._set_status("composer", self.errors.get("composer", self.source), "danger")
+        state = {vision.SEND_SLOT_SEND: "发送箭头 · 输入框已有内容，自动任务将暂停粘贴",
+                 vision.SEND_SLOT_MIC: "麦克风 · 当前不可发送",
+                 vision.SEND_SLOT_PAUSE: "暂停键 · 正在生成"}.get(self.kind)
+        self._set_status("send", state or ("图标不明确" if self.composer else "缺少完整输入区域"),
+                         "success" if self.send else "warning")
+        self._set_status("search", self.search_source if self.search else
+                         self.errors.get("search", "入口不可见 · 执行时可尝试快捷键"),
+                         "success" if self.search else "warning")
 
     def _draw_rect(self, rect: Rect, color: str, scale: float) -> None:
         self.canvas.create_rectangle(
@@ -246,8 +254,8 @@ class CalibrationDialog(tk.Toplevel):
     # -- 保存 ----------------------------------------------------------
 
     def _save(self) -> None:
-        if self.composer is None:
-            self._set_status("composer", "未识别，无法保存", "danger")
+        if self.composer is None or self.source == "局部遮挡":
+            self._set_status("composer", "未完整识别，无法保存", "danger")
             return
 
         frame = self.frame
@@ -266,6 +274,8 @@ class CalibrationDialog(tk.Toplevel):
             "target_title": str(self.window.get("title") or ""),
             "target_process": str(self.window.get("process_name") or ""),
             "target_geometry": winapi.capture_window_geometry(int(self.window["hwnd"])),
+            "anchor_send": None,
+            "anchor_search": None,
             "composer_rect": self.composer.as_dict(),
             "composer_frame": {"width": width, "height": height},
             "anchor_composer": anchor(frame.point_to_screen(self.composer.center)),

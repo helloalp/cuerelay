@@ -28,6 +28,19 @@ COMPOSER_PLACEHOLDERS = (
 )
 
 
+def _placeholder_line(lines, placeholder):
+    """工具栏的单字图标、消息中提及的占位文字都不能代表空输入。"""
+    target = ocr.normalize(placeholder)
+    for line in lines:
+        key = ocr.normalize(line.text)
+        if key == target:
+            return line
+        if (len(target) >= 8 and .8 <= len(key)/len(target) <= 1.2
+                and ocr.similarity(key, target) >= .80):
+            return line
+    return None
+
+
 class Frame:
     """一次窗口客户区快照，识别和坐标换算都以它为基准。"""
 
@@ -171,7 +184,7 @@ class Locator:
             return rect
 
         for placeholder in COMPOSER_PLACEHOLDERS:
-            line = ocr.find_text(lines, placeholder, 0.62)
+            line = _placeholder_line(lines, placeholder)
             if line is None:
                 continue
             rect = derive(line)
@@ -209,38 +222,38 @@ class Locator:
         lines = ocr.recognize(crop)
         if not lines:
             return None
-        texts = [ocr.normalize(line.text) for line in lines]
-        for placeholder in COMPOSER_PLACEHOLDERS:
-            target = ocr.normalize(placeholder)
-            if len(placeholder) < 10:
-                # 短词（Message 之类）只认完整出现，不做模糊匹配：它在界面别处
-                # 太容易撞上，误判成"输入框是空的"会把本来能发的消息拦下来。
-                if any(target in text for text in texts):
-                    return True
-                continue
-            if ocr.find_text(lines, placeholder, 0.62) is not None:
-                return True
-        return False
+        # 多行草稿底部会出现图标、权限和模型名，只看输入区左上方。
+        if composer is not None:
+            lines = [line for line in lines if line.left < region.width * .5
+                     and line.top < min(96, region.height * .55)]
+        return any(_placeholder_line(lines, ph) is not None for ph in COMPOSER_PLACEHOLDERS)
+
+    def visual_composer(self, frame: Frame) -> tuple[Optional[Rect], str]:
+        """校准与执行共用同一帧证据。仅定位，不使用历史锚点。"""
+        bitmap = frame.bitmap
+        bounds = vision.detect_chat_bounds(bitmap)
+        box, complete = vision.outlined_composer(bitmap, bounds)
+        if box is not None:
+            return box, "轮廓" if complete else "局部遮挡"
+        detected = vision._filled_composer(bitmap, bounds)
+        if detected is not None and vision.detect_send_slot(bitmap, detected):
+            return detected, "面板和按钮"
+        try:
+            text_box = self.composer_by_text(frame)
+            if text_box:
+                return text_box, "文字和面板"
+        except Exception as exc:
+            self.log("warning", f"输入框文字识别异常：{exc}")
+        return (detected, "面板") if detected else (None, "未找到输入框边界")
 
     def composer(self, frame: Frame) -> tuple[Optional[Rect], str]:
         if self.recognition_enabled:
-            # 先看占位符：它是"这里确实是输入框"的直接证据。像素面板识别在
-            # 空白较多的界面上容易把一大片背景当成输入框，点下去就全错了。
-            try:
-                from_text = self.composer_by_text(frame)
-            except Exception as exc:
-                self.log("warning", f"输入框文字识别异常：{exc}")
-                from_text = None
-            if from_text is not None:
-                return from_text, "识别"
-
-            try:
-                detected = vision.detect_composer(frame.bitmap)
-            except Exception as exc:  # 识别永远不应该让任务直接崩掉
-                self.log("warning", f"输入框识别异常：{exc}")
-                detected = None
+            detected, source = self.visual_composer(frame)
+            if source == "局部遮挡":
+                self.log("warning", "只看到输入框下缘和按钮，未使用旧坐标。")
+                return None, source
             if detected is not None:
-                return detected, "识别"
+                return detected, source
 
         cached = cached_composer(self.settings, frame)
         if cached is not None:
